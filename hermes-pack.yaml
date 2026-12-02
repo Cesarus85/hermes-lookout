@@ -1,7 +1,6 @@
 # Declarative Hermes Plugin Pack for hermes-proactive
 # Install on any profile or Hermes installation via:
-#   hermes plugins pack install ./hermes-pack.yaml
-# Replace `ref` with the exact 40-character commit SHA once pushed to a Git remote.
+#   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive/main/hermes-pack.yaml
 pack_version: 1
 name: hermes-proactivity-pack
 description: >-
@@ -9,4 +8,4 @@ description: >-
   (Start im non-intrusiven Shadow-Mode, Zero-Residue-Teardown).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
-    ref: "0000000000000000000000000000000000000000"
+    ref: "1cfd3b8970baf83125baa6bd7a2d1f320ae39b4c"
