@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Mapping, Optional
 
 from .config import PASSIVE_SURFACES, ProactiveConfig
+from .conversation_guard import _is_trusted_reminder_mutation
 from .normalize import (
     fingerprint_text,
     format_preview_snippet,
@@ -154,6 +155,7 @@ class BackgroundRadar:
                     lookback_hours=radar_cfg.lookback_hours,
                     now_ts=now_ts,
                     similarity_threshold=cfg.conversation_guard.similarity_threshold,
+                    trusted_reminder_prefixes=cfg.conversation_guard.trusted_reminder_tool_prefixes,
                 )
                 candidates.extend(found)
                 if err:
@@ -181,6 +183,14 @@ class BackgroundRadar:
             )
             if declined is not None:
                 skipped_declined += 1
+                continue
+
+            if self._store.has_similar_proposal(
+                title=cand.title,
+                reason=cand.reason,
+                similarity_threshold=min(0.72, cfg.conversation_guard.similarity_threshold),
+            ):
+                skipped_duplicates += 1
                 continue
 
             prop_id = self._store.upsert_proposal(
@@ -297,6 +307,7 @@ class BackgroundRadar:
         lookback_hours: int,
         now_ts: int,
         similarity_threshold: float,
+        trusted_reminder_prefixes: tuple[str, ...] = (),
     ) -> tuple[list[CandidateProposal], Optional[str]]:
         state_db = home / "state.db"
         if not state_db.is_file():
@@ -304,13 +315,14 @@ class BackgroundRadar:
 
         cutoff = now_ts - max(1, lookback_hours) * 3600
         uri = f"file:{state_db.resolve()}?mode=ro"
-        rows: list[tuple[str, str, str]] = []
+        rows: list[tuple[int, str, str, str]] = []
+        session_msgs: dict[str, list[tuple[int, str, str, str]]] = {}
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
             cur = conn.execute(
                 """
-                SELECT s.id, COALESCE(s.source, ''), m.content
+                SELECT m.id, s.id, COALESCE(s.source, ''), m.content
                 FROM messages m
                 JOIN sessions s ON s.id = m.session_id
                 WHERE m.role = 'user'
@@ -322,7 +334,29 @@ class BackgroundRadar:
                 """,
                 (cutoff,),
             )
-            rows = [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+            rows = [(int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()]
+            session_ids = sorted({r[1] for r in rows})
+            if session_ids:
+                placeholders = ",".join("?" for _ in session_ids)
+                # Inspect tool results in those sessions (read-only) to skip turns already handled
+                # by cronjob_manage or a trusted reminder/task tool (e.g. family-brain).
+                try:
+                    tcur = conn.execute(
+                        f"""
+                        SELECT id, session_id, role, COALESCE(tool_name, ''), COALESCE(content, '')
+                        FROM messages
+                        WHERE session_id IN ({placeholders})
+                        ORDER BY id ASC
+                        """,
+                        session_ids,
+                    )
+                    for mid, sid, role, tool_name, content in tcur.fetchall():
+                        session_msgs.setdefault(str(sid), []).append(
+                            (int(mid), str(role), str(tool_name), str(content))
+                        )
+                except sqlite3.DatabaseError:
+                    # Minimal test schemas without tool_name column degrade gracefully.
+                    session_msgs = {}
         except sqlite3.DatabaseError as exc:
             return [], f"recent_sessions read-only skipped: {exc}"
         finally:
@@ -333,7 +367,7 @@ class BackgroundRadar:
                     pass
 
         results: list[CandidateProposal] = []
-        for _sid, source_label, content in rows:
+        for msg_id, sid, source_label, content in rows:
             if source_label.strip().lower() in PASSIVE_SURFACES:
                 continue
             text = content.strip()
@@ -344,6 +378,12 @@ class BackgroundRadar:
             if any(p.search(text) for p in _THIRD_PARTY_PATTERNS):
                 continue
             if not any(p.search(text) for p in _COMMITMENT_PATTERNS):
+                continue
+            if _was_handled_in_turn(
+                session_msgs.get(sid, ()),
+                user_msg_id=msg_id,
+                trusted_prefixes=trusted_reminder_prefixes,
+            ):
                 continue
             if _is_covered_by_existing_job(text, jobs, threshold=similarity_threshold):
                 continue
@@ -410,6 +450,33 @@ class BackgroundRadar:
             lines.append(f"- `#{it['id']}` **{it['title']}** — {it['reason']}")
         lines.append("Nutze `/proact inbox` zum Prüfen, Annehmen oder dauerhaft Ablehnen.")
         return "\n".join(lines)
+
+
+def _was_handled_in_turn(
+    messages: tuple[tuple[int, str, str, str], ...] | list[tuple[int, str, str, str]],
+    *,
+    user_msg_id: int,
+    trusted_prefixes: tuple[str, ...],
+) -> bool:
+    """Return True if the assistant turn right after *user_msg_id* successfully scheduled or
+    saved a reminder via ``cronjob_manage`` or a trusted reminder tool (e.g. ``family-brain``).
+    """
+    for mid, role, tool_name, content in messages:
+        if mid <= user_msg_id:
+            continue
+        if role == "user":
+            break
+        if role != "tool" or not tool_name:
+            continue
+        low_content = content.lower()
+        if '"success": false' in low_content or '"error":' in low_content or "blocked:" in low_content:
+            continue
+        if tool_name == "cronjob_manage":
+            if '"job_id":' in low_content or '"success": true' in low_content:
+                return True
+        if _is_trusted_reminder_mutation(tool_name, None, trusted_prefixes):
+            return True
+    return False
 
 
 def _is_covered_by_existing_job(text: str, jobs: list[dict[str, Any]], *, threshold: float) -> bool:

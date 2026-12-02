@@ -200,6 +200,78 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIsNotNone(matched)
         self.assertEqual(matched["summary"], "GitHub-Watcher hermes-agent #158538")
 
+        # Also matches conversational wording referencing the same declined issue (#158538)
+        matched_chat = self.store.find_matching_decline(
+            fingerprint="fp-chat-3",
+            prompt_text=(
+                "Ich vergesse immer nachzuschauen, ob es bei GitHub Issue 158538 von "
+                "hermes-agent neue Kommentare gibt – behalt das bitte regelmäßig im Auge"
+            ),
+            summary_text="Offener Punkt aus Chat: GitHub Issue 158538",
+            target_key="*",
+        )
+        self.assertIsNotNone(matched_chat)
+
+    def test_v021_filters_already_handled_turns_and_near_duplicate_proposals(self):
+        # Seed a realistic state.db with tool_name column showing handled turns + near-duplicate messages
+        db_path = self.home / "state.db"
+        db_path.unlink()
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(
+            """
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                role TEXT,
+                tool_name TEXT,
+                content TEXT
+            );
+            """
+        )
+        conn.execute("INSERT INTO sessions VALUES ('s_handled', 'local', ?)", (self.now_ts - 300,))
+        # Handled via family-brain -> must be skipped
+        conn.execute(
+            "INSERT INTO messages (session_id, role, tool_name, content) VALUES ('s_handled', 'user', NULL, ?)",
+            ("Ich vergesse ständig, dass ich am Freitag um 15 Uhr zum Friseur muss",),
+        )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, tool_name, content) VALUES ('s_handled', 'tool', 'family_brain_create_task', ?)",
+            ('{"success": true, "id": "fb-42"}',),
+        )
+        # Handled via cronjob_manage -> must be skipped
+        conn.execute(
+            "INSERT INTO messages (session_id, role, tool_name, content) VALUES ('s_handled', 'user', NULL, ?)",
+            ("Ich muss am Freitag um 17:15 Uhr mit den Kindern zum Training und vergesse das ständig",),
+        )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, tool_name, content) VALUES ('s_handled', 'tool', 'cronjob_manage', ?)",
+            ('{"success": true, "job_id": "2f5bbcb40ecc"}',),
+        )
+        # Genuine unhandled item repeated with slight prefix variation -> must collapse to 1 proposal!
+        conn.execute(
+            "INSERT INTO messages (session_id, role, tool_name, content) VALUES ('s_handled', 'user', NULL, ?)",
+            ("Ich muss unbedingt bis Montag den KFZ-Vertrag kündigen und vergesse das immer.",),
+        )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, tool_name, content) VALUES ('s_handled', 'user', NULL, ?)",
+            ("Hinweis): Ich muss unbedingt bis Montag den KFZ-Vertrag kündigen und vergesse das immer.",),
+        )
+        conn.commit()
+        conn.close()
+
+        self.cfg_dict["background_radar"]["sources"] = ["recent_sessions"]
+        report = self.radar.run_scan()
+        self.assertEqual(len(report.created_ids), 1)
+        self.assertEqual(report.skipped_duplicates, 1)
+        items = self.store.list_proposals(state="open")
+        self.assertEqual(len(items), 1)
+        self.assertIn("KFZ-Vertrag", items[0]["title"])
+
+        # /proact inbox clear empties open proposals cleanly
+        self.assertEqual(self.store.clear_open_proposals(), 1)
+        self.assertEqual(len(self.store.list_proposals(state="open")), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

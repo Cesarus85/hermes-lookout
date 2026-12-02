@@ -177,6 +177,9 @@ class ProactiveController:
         if not args or args[0].lower() == "list":
             return self.format_inbox()
         action = args[0].lower()
+        if action == "clear":
+            count = self._store.clear_open_proposals()
+            return f"{count} offene(r) Inbox-Vorschlag/Vorschläge geleert (gemerkte Ablehnungen bleiben erhalten)."
         if action in {"accept", "dismiss", "decline"} and len(args) >= 2 and args[1].isdigit():
             pid = int(args[1])
             state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
@@ -201,7 +204,7 @@ class ProactiveController:
                 f"Vorschlag `#{pid}` als angenommen markiert: **{updated['title']}**\n"
                 f"Empfohlener nächster Schritt: {updated['suggested_action']}"
             )
-        return "Nutzung: `/proact inbox [list | accept <id> | dismiss <id> | decline <id>]`"
+        return "Nutzung: `/proact inbox [list | accept <id> | dismiss <id> | decline <id> | clear]`"
 
     def format_inbox(self) -> str:
         items = self._store.list_proposals(state="open", limit=20)

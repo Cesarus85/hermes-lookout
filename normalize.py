@@ -189,10 +189,32 @@ _STOPWORDS = frozenset({
 })
 
 
+_ENTITY_ANCHOR_RE = re.compile(
+    r"(?:#\d{3,}|[a-z0-9_.-]+/[a-z0-9_.-]+|[a-z0-9]+-[a-z0-9-]+)",
+    re.IGNORECASE,
+)
+
+
+def extract_entity_anchors(text: str) -> set[str]:
+    """Extract high-specificity anchors (issue IDs like ``#158538``, ``owner/repo``, hyphenated slugs)."""
+    if not text:
+        return set()
+    return {m.group(0).lower() for m in _ENTITY_ANCHOR_RE.finditer(text) if len(m.group(0)) >= 4}
+
+
+def _stem_token(tok: str) -> str:
+    """Lightweight prefix stemmer for German/English inflections (e.g. kindern->kinder, kommentare->komment)."""
+    return tok[:6] if len(tok) > 6 else tok
+
+
 def meaningful_tokens(text: str) -> set[str]:
-    """Extract normalized non-stopword tokens of length >= 3."""
+    """Extract normalized, lightly stemmed non-stopword tokens of length >= 3."""
     norm = normalize_text(text, strip_numbers=True)
-    return {tok for tok in norm.split() if len(tok) >= 3 and tok not in _STOPWORDS}
+    return {_stem_token(tok) for tok in norm.split() if len(tok) >= 3 and tok not in _STOPWORDS}
+
+
+def shared_meaningful_token_count(a: str, b: str) -> int:
+    return len(meaningful_tokens(a) & meaningful_tokens(b))
 
 
 def token_overlap_score(a: str, b: str) -> float:

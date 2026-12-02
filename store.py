@@ -17,7 +17,13 @@ import threading
 import time
 from typing import Any, Optional
 
-from .normalize import normalize_text, text_similarity, token_overlap_score
+from .normalize import (
+    extract_entity_anchors,
+    normalize_text,
+    shared_meaningful_token_count,
+    text_similarity,
+    token_overlap_score,
+)
 
 PLUGIN_STORAGE_NAME = "hermes-proactive"
 DB_FILENAME = "ledger.db"
@@ -280,6 +286,7 @@ class ProactiveStore:
                 (now,),
             ).fetchall()
 
+        candidate_anchors = extract_entity_anchors(f"{summary_text} {prompt_text}")
         for row in rows:
             # Match same target or wildcard/unspecified target.
             row_target = row["target_key"]
@@ -290,11 +297,20 @@ class ProactiveStore:
             if summary_text and row["summary"]:
                 if text_similarity(summary_text, row["summary"]) >= similarity_threshold:
                     return dict(row)
+            row_combined = f"{row['summary']} {row['prompt_norm']}"
+            # High-specificity anchor match (e.g. #158538 or hermes-agent) + at least 1 shared topic token
+            row_anchors = extract_entity_anchors(row_combined)
+            if candidate_anchors and row_anchors and (candidate_anchors & row_anchors):
+                if shared_meaningful_token_count(f"{summary_text} {prompt_text}", row_combined) >= 2:
+                    return dict(row)
             if norm_prompt and row["prompt_norm"]:
                 if text_similarity(norm_prompt, row["prompt_norm"]) >= similarity_threshold:
                     return dict(row)
                 # Length-invariant overlap catches a short re-proposal matching a verbose declined prompt
-                if token_overlap_score(prompt_text, row["prompt_norm"]) >= 0.72:
+                if token_overlap_score(prompt_text, row["prompt_norm"]) >= 0.68:
+                    return dict(row)
+                # Many shared rare topic tokens (e.g. github + issue + hermes + agent + kommentar)
+                if shared_meaningful_token_count(prompt_text, row_combined) >= 4:
                     return dict(row)
         return None
 
@@ -698,6 +714,41 @@ class ProactiveStore:
                 )
                 conn.execute("COMMIT")
                 return int(cur.lastrowid)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def has_similar_proposal(
+        self,
+        *,
+        title: str,
+        reason: str,
+        similarity_threshold: float = 0.72,
+    ) -> bool:
+        """Return True if an existing proposal (any state) is semantically a near-duplicate."""
+        cand_text = f"{title} {reason}".strip()
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT title, reason FROM proposals ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+        for row in rows:
+            existing = f"{row['title']} {row['reason']}".strip()
+            if text_similarity(title, str(row["title"])) >= similarity_threshold:
+                return True
+            if token_overlap_score(cand_text, existing) >= 0.70:
+                return True
+        return False
+
+    def clear_open_proposals(self) -> int:
+        """Delete all currently open proposals (preserves declined/dismissed history)."""
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM proposals WHERE state = 'open'")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
