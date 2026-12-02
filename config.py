@@ -107,7 +107,7 @@ class DeliveryGateConfig:
     bypass_oneshots: bool = True
 
 
-DEFAULT_RADAR_SOURCES: Tuple[str, ...] = ("cron_health", "recent_sessions")
+DEFAULT_RADAR_SOURCES: Tuple[str, ...] = ("cron_health", "recent_sessions", "markdown_tasks")
 
 
 @dataclass(frozen=True)
@@ -118,10 +118,18 @@ class BackgroundRadarConfig:
     interval_hours: float = 12.0
     min_idle_hours: float = 1.0
     lookback_hours: int = 48
+    upcoming_hours: int = 48
+    clash_window_minutes: int = 60
     max_proposals_per_scan: int = 5
     sources: Tuple[str, ...] = DEFAULT_RADAR_SOURCES
+    markdown_vault_paths: Tuple[str, ...] = ()
+    assignee_filter: Tuple[str, ...] = ()
     mcp_allowlist: Tuple[str, ...] = ()
     notify_via_gateway: bool = False
+    max_pushes_per_day: int = 2
+    notify_platform: str = ""
+    notify_chat_id: str = ""
+    notify_user_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -225,16 +233,26 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         sources = tuple(str(s).strip().lower() for s in raw_sources if str(s).strip())
     else:
         sources = DEFAULT_RADAR_SOURCES
+    vault_paths = tuple(str(p).strip() for p in (br.get("markdown_vault_paths") or ()) if str(p).strip())
+    assignees = tuple(str(a).strip().lower() for a in (br.get("assignee_filter") or ()) if str(a).strip())
     allowlist = tuple(str(s).strip() for s in (br.get("mcp_allowlist") or ()) if str(s).strip())
     radar = BackgroundRadarConfig(
         enabled=_as_bool(br.get("enabled"), False),
         interval_hours=_as_float(br.get("interval_hours"), 12.0, minimum=1.0, maximum=168.0),
         min_idle_hours=_as_float(br.get("min_idle_hours"), 1.0, minimum=0.25, maximum=48.0),
         lookback_hours=_as_int(br.get("lookback_hours"), 48, minimum=1, maximum=336),
+        upcoming_hours=_as_int(br.get("upcoming_hours"), 48, minimum=1, maximum=336),
+        clash_window_minutes=_as_int(br.get("clash_window_minutes"), 60, minimum=5, maximum=360),
         max_proposals_per_scan=_as_int(br.get("max_proposals_per_scan"), 5, minimum=1, maximum=25),
         sources=sources,
+        markdown_vault_paths=vault_paths,
+        assignee_filter=assignees,
         mcp_allowlist=allowlist,
         notify_via_gateway=_as_bool(br.get("notify_via_gateway"), False),
+        max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 2, minimum=0, maximum=20),
+        notify_platform=str(br.get("notify_platform") or "").strip().lower(),
+        notify_chat_id=str(br.get("notify_chat_id") or "").strip(),
+        notify_user_id=str(br.get("notify_user_id") or "").strip(),
     )
 
     shadow_log_limit = _as_int(data.get("shadow_log_limit"), 500, minimum=50, maximum=10_000)

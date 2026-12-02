@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 
 def register(ctx: Any) -> None:
@@ -33,6 +33,18 @@ def register(ctx: Any) -> None:
 
     def _set_radar_enabled(enabled: bool) -> None:
         ctx.set_config("background_radar.enabled", bool(enabled))
+
+    def _set_notify_enabled(enabled: bool) -> None:
+        ctx.set_config("background_radar.notify_via_gateway", bool(enabled))
+
+    def _gateway_injection_allowed() -> bool:
+        try:
+            checker = getattr(ctx, "_gateway_injection_allowed", None)
+            if callable(checker):
+                return bool(checker())
+        except Exception:
+            pass
+        return False
 
     def _in_cron() -> bool:
         try:
@@ -61,9 +73,9 @@ def register(ctx: Any) -> None:
     def _call_mcp_safe(server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return ctx.call_mcp(server, tool, arguments)
 
-    def _notify_safe(text: str) -> bool:
+    def _inject_origin_safe(text: str, origin: dict[str, Any]) -> bool:
         try:
-            return bool(ctx.inject_message(text))
+            return bool(ctx.inject_message(text, origin=origin))
         except Exception:
             return False
 
@@ -87,7 +99,7 @@ def register(ctx: Any) -> None:
         store=store,
         get_config=_get_config,
         call_mcp_provider=_call_mcp_safe if hasattr(ctx, "call_mcp") else None,
-        notify_provider=_notify_safe if hasattr(ctx, "inject_message") else None,
+        inject_origin_provider=_inject_origin_safe if hasattr(ctx, "inject_message") else None,
     )
 
     controller = ProactiveController(
@@ -98,6 +110,8 @@ def register(ctx: Any) -> None:
         on_clear_runtime=guard.clear_runtime_state,
         radar=radar,
         set_radar_enabled=_set_radar_enabled,
+        set_notify_enabled=_set_notify_enabled,
+        gateway_injection_allowed=_gateway_injection_allowed,
     )
 
     # 1. System-prompt section (in-memory only; empty string in off/shadow/passive surfaces)

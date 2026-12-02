@@ -91,16 +91,26 @@ CREATE INDEX IF NOT EXISTS idx_shadow_events_time
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     fingerprint TEXT NOT NULL UNIQUE,
-    source TEXT NOT NULL,             -- cron_health | recent_sessions | mcp:<server>
+    source TEXT NOT NULL,             -- cron_health | recent_sessions | markdown_tasks | mcp:<server>
     title TEXT NOT NULL,
     reason TEXT NOT NULL,             -- explicit "Warum?" explanation
     suggested_action TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    notified_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_state
     ON proposals (state, created_at);
+
+CREATE TABLE IF NOT EXISTS radar_pushes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_key TEXT NOT NULL,
+    proposal_count INTEGER NOT NULL,
+    sent_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_radar_pushes_time
+    ON radar_pushes (sent_at);
 """
 
 
@@ -195,6 +205,10 @@ class ProactiveStore:
                 conn.isolation_level = None
             conn.row_factory = sqlite3.Row
             conn.executescript(_SCHEMA_SQL)
+            # Forward-compatible migration for v0.2.x databases lacking proposals.notified_at
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
+            if "notified_at" not in cols:
+                conn.execute("ALTER TABLE proposals ADD COLUMN notified_at INTEGER")
             _chmod_safe(db_file, 0o600)
             self._conn = conn
             self._active_dir = target_dir
@@ -749,6 +763,56 @@ class ProactiveStore:
                 cur = conn.execute("DELETE FROM proposals WHERE state = 'open'")
                 conn.execute("COMMIT")
                 return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_unnotified_open_proposals(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT * FROM proposals
+                WHERE state = 'open' AND notified_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 25)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_radar_pushes_since(self, since_ts: int) -> int:
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT COUNT(*) FROM radar_pushes WHERE sent_at >= ?",
+                (since_ts,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def record_radar_push(
+        self,
+        *,
+        target_key: str,
+        proposal_ids: list[int],
+        now_ts: Optional[int] = None,
+    ) -> None:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO radar_pushes (target_key, proposal_count, sent_at) VALUES (?, ?, ?)",
+                    (target_key[:120], len(proposal_ids), now),
+                )
+                if proposal_ids:
+                    placeholders = ",".join("?" for _ in proposal_ids)
+                    conn.execute(
+                        f"UPDATE proposals SET notified_at = ? WHERE id IN ({placeholders})",
+                        [now, *proposal_ids],
+                    )
+                conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

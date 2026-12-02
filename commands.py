@@ -28,6 +28,8 @@ class ProactiveController:
         on_clear_runtime: Callable[[], None],
         radar: Optional[BackgroundRadar] = None,
         set_radar_enabled: Optional[Callable[[bool], None]] = None,
+        set_notify_enabled: Optional[Callable[[bool], None]] = None,
+        gateway_injection_allowed: Optional[Callable[[], bool]] = None,
         native_cards_detector: Callable[[], bool] = detect_native_schedule_cards,
     ) -> None:
         self._store = store
@@ -37,6 +39,8 @@ class ProactiveController:
         self._on_clear_runtime = on_clear_runtime
         self._radar = radar
         self._set_radar_enabled = set_radar_enabled
+        self._set_notify_enabled = set_notify_enabled
+        self._gateway_injection_allowed = gateway_injection_allowed or (lambda: False)
         self._native_cards_detector = native_cards_detector
 
     # ── Slash command (/proactive) ────────────────────────────────────────
@@ -73,6 +77,9 @@ class ProactiveController:
 
         if sub == "radar":
             return self._handle_radar_toggle(tokens[1:])
+
+        if sub == "notify":
+            return self._handle_notify(tokens[1:])
 
         if sub in {"shadow-log", "audit"}:
             limit = 15
@@ -173,6 +180,40 @@ class ProactiveController:
             f"ist jetzt **`{'an' if enabled else 'aus'}`**."
         )
 
+    def _handle_notify(self, args: list[str]) -> str:
+        cfg = self._get_config().background_radar
+        sub = args[0].lower() if args else ""
+        if sub == "test":
+            if self._radar is None:
+                return "Background-Radar ist nicht initialisiert."
+            _ok, msg = self._radar.send_test_notification()
+            return msg
+        if sub not in {"on", "off"}:
+            target = self._radar.resolve_notify_target() if self._radar else None
+            target_str = f"{target['platform']}" if target else "nicht erkannt"
+            perm = "erlaubt" if self._gateway_injection_allowed() else "noch nicht freigegeben"
+            return (
+                f"Aktive Radar-Benachrichtigungen: `{'an' if cfg.notify_via_gateway else 'aus'}` "
+                f"(Ziel: `{target_str}`, Limit: `{cfg.max_pushes_per_day}/Tag`, Gateway-Recht: `{perm}`).\n"
+                "Nutzung: `/proact notify on | off | test`"
+            )
+        if self._set_notify_enabled is None:
+            return "Notify-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
+        enabled = sub == "on"
+        self._set_notify_enabled(enabled)
+        if not enabled:
+            return f"Aktive Radar-Benachrichtigungen für Profil `{self._profile_name_provider()}` sind jetzt **`aus`** (Funde bleiben still in `/proact inbox`)."
+        if not self._gateway_injection_allowed():
+            return (
+                f"Aktive Radar-Benachrichtigungen sind jetzt **`an`** — damit Hermes proaktiv in deinen Chat schreiben darf, "
+                "muss einmalig in `config.yaml` unter `plugins.entries.hermes-proactive` das Recht "
+                "`allow_gateway_injection: true` gesetzt sein."
+            )
+        return (
+            f"Aktive Radar-Benachrichtigungen für Profil `{self._profile_name_provider()}` sind jetzt **`an`** "
+            f"(max. `{cfg.max_pushes_per_day}/Tag`, außerhalb der Ruhezeiten). Teste optional mit `/proact notify test`."
+        )
+
     def _handle_inbox(self, args: list[str]) -> str:
         if not args or args[0].lower() == "list":
             return self.format_inbox()
@@ -253,7 +294,8 @@ class ProactiveController:
             f"- Delivery-Gate (Agent-Cron): `{'an' if cfg.delivery_gate.enabled else 'aus'}` "
             f"(Cap={cfg.delivery_gate.daily_cap_per_target}/Tag, Quiet={qh}, Repeat={cfg.delivery_gate.repeat_threshold}×)",
             f"- Background-Radar (read-only): `{'an' if cfg.background_radar.enabled else 'aus'}` "
-            f"(Quellen={radar_sources}, Intervall={cfg.background_radar.interval_hours}h)",
+            f"(Quellen={radar_sources}, Intervall={cfg.background_radar.interval_hours}h, "
+            f"Aktiv-Push={'an' if cfg.background_radar.notify_via_gateway else 'aus'})",
             f"- Inbox offen: `{stats['open_proposals']}` | Gemerkte Ablehnungen: `{stats['active_declines']}` "
             f"| Zurückgestellt: `{stats['held_deliveries']}` | Repeat-Streaks (≥2): `{stats['active_repeat_streaks']}`",
             f"- Auditierte Nutzer-Jobs: `{stats['tracked_created_jobs']}`",
@@ -273,11 +315,18 @@ class ProactiveController:
         cfg = self._get_config()
         native_cards = self._native_cards_detector()
         data_dir = self._store.data_dir
+        vaults = [v.name for v in self._radar.discover_vault_paths(cfg)] if self._radar else []
+        target = self._radar.resolve_notify_target(cfg) if self._radar else None
+        target_desc = f"{target['platform']}" if target else "none"
+        gw_perm = "allowed" if self._gateway_injection_allowed() else "not granted (set allow_gateway_injection: true)"
         lines = [
             f"hermes-proactive doctor (Profil: {self._profile_name_provider()})",
             f"  mode:                   {cfg.mode}",
             f"  data_dir:               {data_dir} (isolated plugin-data)",
             f"  native_schedule_cards:  {'detected (PR #158289)' if native_cards else 'not present (using plugin approval fallback)'}",
+            f"  radar_vaults_readonly:  {', '.join(vaults) if vaults else 'none'}",
+            f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
+            f"  gateway_injection:      {gw_perm}",
             f"  api_server_surface:     passive by design",
             f"  no_agent_cron_coverage: awaiting upstream Step 6 hooks (#57971 / #74546); agent-backed cron runs covered",
             f"  foreign_files_mutated:  none (SOUL.md, MEMORY.md, cron/jobs.json untouched)",
@@ -335,6 +384,7 @@ class ProactiveController:
             "- `/proact inbox [list|accept <id>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
             "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
             "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
+            "- `/proact notify <on|off|test>` — aktives Anstupsen bei Radar-Funden steuern",
             "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
             "- `/proact repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
             "- `/proact budget [reset]` — Tagesbudget & zurückgestellte Updates",
@@ -352,6 +402,8 @@ class ProactiveController:
         sub.add_parser("scan", help="Run a read-only background radar scan immediately")
         p_radar = sub.add_parser("radar", help="Toggle periodic read-only idle scanner (on | off)")
         p_radar.add_argument("state", choices=["on", "off"])
+        p_notify = sub.add_parser("notify", help="Toggle active gateway notifications for radar findings (on | off | test)")
+        p_notify.add_argument("state", choices=["on", "off", "test"])
         p_audit = sub.add_parser("audit", help="Show recent shadow/audit log entries")
         p_audit.add_argument("--limit", type=int, default=20, help="Number of entries to show")
         p_mode = sub.add_parser("mode", help="Switch operating mode (off | shadow | suggest | full)")
@@ -379,6 +431,9 @@ class ProactiveController:
             return 0
         if cmd == "radar":
             print(self._handle_radar_toggle([str(args.state)]))
+            return 0
+        if cmd == "notify":
+            print(self._handle_notify([str(args.state)]))
             return 0
         if cmd == "audit":
             print(self.format_audit(limit=int(getattr(args, "limit", 20))))

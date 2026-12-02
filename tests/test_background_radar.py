@@ -272,6 +272,92 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(self.store.clear_open_proposals(), 1)
         self.assertEqual(len(self.store.list_proposals(state="open")), 0)
 
+    def test_v030_markdown_tasks_overdue_noremind_clash_and_assignee_filter(self):
+        vault = self.home / "FakeFamilyBrain"
+        (vault / "30 Alltag").mkdir(parents=True)
+        (vault / ".obsidian").mkdir(parents=True)
+        # Auto-discovery via family-brain/config.json
+        (self.home / "family-brain").mkdir(parents=True)
+        (self.home / "family-brain" / "config.json").write_text(
+            json.dumps({"vault_path": str(vault)}),
+            encoding="utf-8",
+        )
+        # 1. Overdue active task for Stefan
+        (vault / "30 Alltag" / "steuer.md").write_text(
+            "---\ntitle: Steuer abgeben\nstatus: active\ndue: '2026-12-01T10:00:00+00:00'\nassigned_to:\n- stefan\n---\n",
+            encoding="utf-8",
+        )
+        # 2. Upcoming task WITHOUT remind_at (14:00 today)
+        (vault / "30 Alltag" / "arzt.md").write_text(
+            "---\ntitle: Zahnarzt\nstatus: active\ndue: '2026-12-02T14:00:00+00:00'\nassigned_to:\n- stefan\n---\n",
+            encoding="utf-8",
+        )
+        # 3. Upcoming task WITH remind_at (14:30 today -> clashes with Zahnarzt by 30m!)
+        (vault / "30 Alltag" / "schule.md").write_text(
+            "---\ntitle: Elternabend\nstatus: active\ndue: '2026-12-02T14:30:00+00:00'\nremind_at: '2026-12-02T13:30:00+00:00'\nnotify: true\nassigned_to:\n- stefan\n---\n",
+            encoding="utf-8",
+        )
+        # 4. Task assigned to someone else -> filtered out by assignee_filter
+        (vault / "30 Alltag" / "sophia.md").write_text(
+            "---\ntitle: Mathe Hausaufgaben\nstatus: active\ndue: '2026-12-01T09:00:00+00:00'\nassigned_to:\n- sophia\n---\n",
+            encoding="utf-8",
+        )
+        # 5. Completed task -> ignored
+        (vault / "30 Alltag" / "done.md").write_text(
+            "---\ntitle: Alt erledigt\nstatus: done\ndue: '2026-12-01T08:00:00+00:00'\n---\n",
+            encoding="utf-8",
+        )
+
+        self.cfg_dict["background_radar"]["sources"] = ["markdown_tasks"]
+        self.cfg_dict["background_radar"]["assignee_filter"] = ["stefan"]
+        report = self.radar.run_scan()
+        self.assertEqual(report.scanned_sources, ("markdown_tasks",))
+
+        titles = [p["title"] for p in self.store.list_proposals(state="open")]
+        self.assertTrue(any("Überfällige Aufgabe: Steuer abgeben" in t for t in titles))
+        self.assertTrue(any("Bevorstehender Termin ohne Erinnerung: Zahnarzt" in t for t in titles))
+        self.assertTrue(any("Termin-Konflikt" in t and "Zahnarzt" in t and "Elternabend" in t for t in titles))
+        # Elternabend had remind_at -> no "ohne Erinnerung" warning for it!
+        self.assertFalse(any("ohne Erinnerung: Elternabend" in t for t in titles))
+        self.assertFalse(any("Mathe" in t or "Alt erledigt" in t for t in titles))
+
+    def test_v030_active_gateway_push_respects_quiet_hours_and_no_double_notify(self):
+        pushed: list[tuple[str, dict]] = []
+        self.cfg_dict["background_radar"].update({
+            "sources": ["cron_health"],
+            "notify_via_gateway": True,
+            "max_pushes_per_day": 1,
+        })
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            inject_origin_provider=lambda text, origin: (pushed.append((text, dict(origin))) or True),
+            origin_resolver=lambda _cfg: {"platform": "telegram", "chat_id": "12345", "chat_type": "dm", "user_id": "12345"},
+            now_provider=lambda: self.now,
+        )
+
+        # Quiet hours (23:00) -> proposals stored, but NOT pushed yet
+        self.now = datetime(2026, 12, 2, 23, 0, tzinfo=timezone.utc)
+        rep_quiet = radar.run_scan(allow_push=True)
+        self.assertGreater(len(rep_quiet.created_ids), 0)
+        self.assertEqual(rep_quiet.pushed_count, 0)
+        self.assertIn("quiet", rep_quiet.push_note)
+        self.assertEqual(len(pushed), 0)
+
+        # Daytime (10:00) -> pushes unnotified open proposals once
+        self.now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+        rep_day = radar.run_scan(allow_push=True)
+        self.assertGreater(rep_day.pushed_count, 0)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0][1]["platform"], "telegram")
+        self.assertIn("KEINE Schreib-, Sende- oder Cronjob-Tools", pushed[0][0])
+
+        # Running again does NOT push the same proposals twice
+        rep_again = radar.run_scan(allow_push=True)
+        self.assertEqual(rep_again.pushed_count, 0)
+        self.assertEqual(len(pushed), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

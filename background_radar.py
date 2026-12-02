@@ -1,26 +1,28 @@
-"""Modul 2 (v0.2): Opt-in, code-enforced READ-ONLY background scanner.
+"""Modul 2 (v0.3): Opt-in, code-enforced READ-ONLY background scanner with
+controlled proactive gateway delivery.
 
 Runs on Hermes's built-in plugin idle-task scheduler (``ctx.register_idle_task``)
 and on demand via ``/proact scan`` / ``hermes proactive scan``.
 
 Hard safety boundaries:
 - Strictly read-only: opens ``state.db`` with SQLite ``?mode=ro``, reads
-  ``cron/jobs.json`` read-only, and blocks any MCP tool name containing mutating verbs.
-- Never creates or edits cron jobs, never mutates ``SOUL.md`` / ``MEMORY.md`` / ``state.db``.
-- Produces only traceable proposals in ``plugin-data/hermes-proactive/ledger.db``
-  (each carrying an explicit ``reason`` — "Warum?").
+  ``cron/jobs.json`` and Markdown vaults read-only, and blocks any MCP tool name
+  containing mutating verbs.
+- Never creates or edits cron jobs, never mutates ``SOUL.md`` / ``MEMORY.md`` / ``state.db`` / vaults.
+- Active chat nudges require BOTH ``background_radar.notify_via_gateway: true`` AND
+  Hermes's explicit ``allow_gateway_injection: true`` gate, respect quiet hours and
+  ``max_pushes_per_day``, and never notify the same proposal twice.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import time
 from typing import Any, Callable, Mapping, Optional
 
 from .config import PASSIVE_SURFACES, ProactiveConfig
@@ -33,7 +35,7 @@ from .normalize import (
     text_similarity,
     token_overlap_score,
 )
-from .store import ProactiveStore
+from .store import ProactiveStore, local_day_start_timestamp
 
 # Code-enforced read-only boundary for optional MCP sources.
 _MUTATING_MCP_VERB_RE = re.compile(
@@ -71,6 +73,10 @@ _THIRD_PARTY_PATTERNS = (
     re.compile(r"\b(?:mein\s+kollege|meine\s+kollegin|ein\s+freund|eine\s+freundin|my\s+colleague|a\s+friend)\b", re.IGNORECASE),
 )
 
+_ACTIVE_TASK_STATUSES = frozenset({"active", "open", "todo", "pending", "in_progress", "in-progress"})
+_PREFERRED_PLATFORMS = ("telegram", "whatsapp", "signal", "slack", "discord")
+_MAX_VAULT_FILES = 400
+
 
 @dataclass(frozen=True)
 class CandidateProposal:
@@ -88,11 +94,24 @@ class ScanReport:
     created_ids: tuple[int, ...]
     skipped_duplicates: int
     skipped_declined: int
+    pushed_count: int
+    push_note: str
     errors: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class ParsedMarkdownTask:
+    path: Path
+    title: str
+    status: str
+    due: Optional[datetime]
+    has_reminder: bool
+    notify: bool
+    assignees: tuple[str, ...]
+
+
 class BackgroundRadar:
-    """Strictly read-only background scanner producing proposals for ``/proact inbox``."""
+    """Strictly read-only background scanner producing proposals and optional gentle chat nudges."""
 
     def __init__(
         self,
@@ -101,27 +120,89 @@ class BackgroundRadar:
         get_config: Callable[[], ProactiveConfig],
         hermes_home_provider: Optional[Callable[[], Path]] = None,
         call_mcp_provider: Optional[Callable[[str, str, dict[str, Any]], dict[str, Any]]] = None,
-        notify_provider: Optional[Callable[[str], bool]] = None,
+        inject_origin_provider: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
+        origin_resolver: Optional[Callable[[ProactiveConfig], Optional[dict[str, Any]]]] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self._store = store
         self._get_config = get_config
         self._hermes_home_provider = hermes_home_provider or _default_hermes_home
         self._call_mcp_provider = call_mcp_provider
-        self._notify_provider = notify_provider
+        self._inject_origin_provider = inject_origin_provider
+        self._origin_resolver = origin_resolver or resolve_home_channel_origin
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
+
+    def discover_vault_paths(self, cfg: Optional[ProactiveConfig] = None) -> list[Path]:
+        """Discover configured + Family-Brain markdown vaults strictly read-only."""
+        active_cfg = cfg or self._get_config()
+        seen: set[Path] = set()
+        vaults: list[Path] = []
+        for raw in active_cfg.background_radar.markdown_vault_paths:
+            p = Path(raw).expanduser()
+            if p.is_dir():
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    vaults.append(rp)
+
+        # Auto-discover Family Brain vault if present in this Hermes home (read-only).
+        fb_cfg = self._hermes_home_provider() / "family-brain" / "config.json"
+        if fb_cfg.is_file():
+            try:
+                data = json.loads(fb_cfg.read_text(encoding="utf-8"))
+                vp = data.get("vault_path") if isinstance(data, dict) else None
+                if isinstance(vp, str) and vp.strip():
+                    p = Path(vp).expanduser()
+                    if p.is_dir():
+                        rp = p.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            vaults.append(rp)
+            except (OSError, ValueError, TypeError):
+                pass
+        return vaults
+
+    def resolve_notify_target(self, cfg: Optional[ProactiveConfig] = None) -> Optional[dict[str, Any]]:
+        active_cfg = cfg or self._get_config()
+        try:
+            return self._origin_resolver(active_cfg)
+        except Exception:
+            return None
 
     def run_idle_tick(self, _run: Any = None) -> Optional[str]:
         """Entry point for ``ctx.register_idle_task``. Short, idempotent, fail-open."""
         cfg = self._get_config()
         if cfg.is_off or not cfg.background_radar.enabled:
             return None
-        report = self.run_scan(force=False)
-        if not report.created_ids:
+        report = self.run_scan(force=False, allow_push=True)
+        if not report.created_ids and report.pushed_count == 0:
             return f"0 new proposals ({', '.join(report.scanned_sources) or 'no sources'})"
-        return f"{len(report.created_ids)} new proposal(s) filed to /proact inbox"
+        pushed = f", pushed {report.pushed_count}" if report.pushed_count else ""
+        return f"{len(report.created_ids)} new proposal(s){pushed}"
 
-    def run_scan(self, *, force: bool = False) -> ScanReport:
+    def send_test_notification(self) -> tuple[bool, str]:
+        """Send one controlled test proactive brief to the resolved home channel."""
+        cfg = self._get_config()
+        origin = self.resolve_notify_target(cfg)
+        if origin is None:
+            return False, "Kein Home-Channel gefunden (prüfe z. B. TELEGRAM_HOME_CHANNEL in .env oder notify_platform/notify_chat_id)."
+        if self._inject_origin_provider is None:
+            return False, "Kein aktiver Gateway-Injector verfügbar (nur im laufenden Gateway möglich)."
+        brief = (
+            "[hermes-proactive test] Bitte melde dich mit einem einzigen kurzen Satz beim Nutzer: "
+            "„Proaktive Radar-Benachrichtigungen für dieses Profil funktionieren — ich melde mich künftig "
+            "nur, wenn wirklich etwas Neues anliegt.“ Führe KEINE Tools aus."
+        )
+        ok = bool(self._inject_origin_provider(brief, origin))
+        target_label = f"{origin.get('platform')}:{_mask_id(str(origin.get('chat_id') or ''))}"
+        if ok:
+            return True, f"Test-Benachrichtigung an `{target_label}` übergeben."
+        return False, (
+            f"Gateway hat die Zustellung an `{target_label}` abgelehnt. "
+            "Prüfe, ob `plugins.entries.hermes-proactive.allow_gateway_injection: true` in `config.yaml` gesetzt ist."
+        )
+
+    def run_scan(self, *, force: bool = False, allow_push: bool = False) -> ScanReport:
         """Run a read-only scan across configured sources.
 
         With ``force=True`` (used by ``/proact scan``), scans even if
@@ -130,9 +211,9 @@ class BackgroundRadar:
         cfg = self._get_config()
         radar_cfg = cfg.background_radar
         if cfg.is_off and not force:
-            return ScanReport((), (), 0, 0, ())
+            return ScanReport((), (), 0, 0, 0, "", ())
         if not radar_cfg.enabled and not force:
-            return ScanReport((), (), 0, 0, ())
+            return ScanReport((), (), 0, 0, 0, "", ())
 
         now_dt = self._now_provider()
         now_ts = int(now_dt.timestamp())
@@ -160,6 +241,14 @@ class BackgroundRadar:
                 candidates.extend(found)
                 if err:
                     errors.append(err)
+            elif source == "markdown_tasks":
+                scanned.append("markdown_tasks")
+                found, md_errors = self._scan_markdown_tasks(
+                    cfg=cfg,
+                    now_dt=now_dt,
+                )
+                candidates.extend(found)
+                errors.extend(md_errors)
             elif source == "mcp_sources":
                 scanned.append("mcp_sources")
                 found, mcp_errors = self._scan_mcp_sources(radar_cfg.mcp_allowlist)
@@ -214,30 +303,64 @@ class BackgroundRadar:
                     now_ts=now_ts,
                 )
 
-        # Optional digest notification only when explicitly opted in, active, and outside quiet hours.
-        if (
-            created_ids
-            and cfg.is_active
-            and radar_cfg.notify_via_gateway
-            and self._notify_provider is not None
-        ):
-            qh = cfg.delivery_gate.quiet_hours
-            is_quiet = bool(qh and qh.contains(now_dt.hour, now_dt.minute))
-            if not is_quiet:
-                digest = self._format_notification_digest(created_ids)
-                if digest:
-                    try:
-                        self._notify_provider(digest)
-                    except Exception:
-                        pass
+        pushed_count = 0
+        push_note = ""
+        if allow_push:
+            pushed_count, push_note = self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
 
         return ScanReport(
             scanned_sources=tuple(scanned),
             created_ids=tuple(created_ids),
             skipped_duplicates=skipped_duplicates,
             skipped_declined=skipped_declined,
+            pushed_count=pushed_count,
+            push_note=push_note,
             errors=tuple(errors),
         )
+
+    def _maybe_push_unnotified(
+        self,
+        *,
+        cfg: ProactiveConfig,
+        now_dt: datetime,
+        now_ts: int,
+    ) -> tuple[int, str]:
+        radar_cfg = cfg.background_radar
+        if not cfg.is_active or not radar_cfg.notify_via_gateway:
+            return 0, ""
+        if self._inject_origin_provider is None:
+            return 0, "no gateway injector"
+
+        pending = self._store.list_unnotified_open_proposals(limit=radar_cfg.max_proposals_per_scan)
+        if not pending:
+            return 0, ""
+
+        qh = cfg.delivery_gate.quiet_hours
+        if qh and qh.contains(now_dt.hour, now_dt.minute):
+            return 0, "deferred (quiet hours)"
+
+        day_start = local_day_start_timestamp(now_dt)
+        pushes_today = self._store.count_radar_pushes_since(day_start)
+        if radar_cfg.max_pushes_per_day > 0 and pushes_today >= radar_cfg.max_pushes_per_day:
+            return 0, f"deferred (daily push cap {pushes_today}/{radar_cfg.max_pushes_per_day})"
+
+        origin = self.resolve_notify_target(cfg)
+        if origin is None:
+            return 0, "no home channel configured"
+
+        brief = _format_proactive_brief(pending)
+        ok = False
+        try:
+            ok = bool(self._inject_origin_provider(brief, origin))
+        except Exception:
+            ok = False
+        if not ok:
+            return 0, "gateway injection refused (check allow_gateway_injection: true)"
+
+        target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
+        ids = [int(p["id"]) for p in pending]
+        self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
+        return len(ids), f"pushed to {origin.get('platform')}"
 
     # ── Source 1: cron_health (deterministic, 0 tokens) ───────────────────
 
@@ -251,7 +374,6 @@ class BackgroundRadar:
             if not job_id:
                 continue
 
-            # 1a. Repeated failures or delivery errors
             streak = int(job.get("failure_streak") or 0)
             last_err = str(job.get("last_delivery_error") or job.get("last_error") or "").strip()
             if streak >= 2 or job.get("last_delivery_error"):
@@ -266,7 +388,6 @@ class BackgroundRadar:
                     match_text=f"cron health failure {name} {job_id}",
                 ))
 
-            # 1b. Frequent ungated agent-backed watcher (token burn risk from #158538 Step 3)
             no_agent = bool(job.get("no_agent"))
             has_monitor = bool(job.get("monitor_script") or job.get("monitor_url"))
             sched = job.get("schedule") if isinstance(job.get("schedule"), Mapping) else {}
@@ -283,7 +404,6 @@ class BackgroundRadar:
                         match_text=f"ungated monitor script watcher {name} {job_id}",
                     ))
 
-            # 1c. Broad deliver: "all"
             deliver = str(job.get("deliver") or "").strip().lower()
             if deliver == "all":
                 fp = fingerprint_text(f"cron_health:deliver_all:{job_id}", strip_numbers=False)
@@ -338,8 +458,6 @@ class BackgroundRadar:
             session_ids = sorted({r[1] for r in rows})
             if session_ids:
                 placeholders = ",".join("?" for _ in session_ids)
-                # Inspect tool results in those sessions (read-only) to skip turns already handled
-                # by cronjob_manage or a trusted reminder/task tool (e.g. family-brain).
                 try:
                     tcur = conn.execute(
                         f"""
@@ -355,7 +473,6 @@ class BackgroundRadar:
                             (int(mid), str(role), str(tool_name), str(content))
                         )
                 except sqlite3.DatabaseError:
-                    # Minimal test schemas without tool_name column degrade gracefully.
                     session_msgs = {}
         except sqlite3.DatabaseError as exc:
             return [], f"recent_sessions read-only skipped: {exc}"
@@ -400,7 +517,103 @@ class BackgroundRadar:
             ))
         return results, None
 
-    # ── Source 3: optional read-only MCP allowlist ────────────────────────
+    # ── Source 3: markdown_tasks (Family Brain / Obsidian vaults, 0 tokens) ──
+
+    def _scan_markdown_tasks(
+        self,
+        *,
+        cfg: ProactiveConfig,
+        now_dt: datetime,
+    ) -> tuple[list[CandidateProposal], list[str]]:
+        vaults = self.discover_vault_paths(cfg)
+        if not vaults:
+            return [], []
+
+        radar_cfg = cfg.background_radar
+        assignees_filter = set(radar_cfg.assignee_filter)
+        tasks: list[ParsedMarkdownTask] = []
+        errors: list[str] = []
+
+        scanned_files = 0
+        for vault in vaults:
+            try:
+                for path in sorted(vault.rglob("*.md")):
+                    if scanned_files >= _MAX_VAULT_FILES:
+                        break
+                    rel_parts = path.relative_to(vault).parts
+                    if any(part.startswith(".") for part in rel_parts):
+                        continue
+                    scanned_files += 1
+                    parsed = _parse_markdown_task_file(path, default_tz=now_dt.tzinfo or timezone.utc)
+                    if parsed is None:
+                        continue
+                    if parsed.status not in _ACTIVE_TASK_STATUSES:
+                        continue
+                    if assignees_filter and parsed.assignees and not (assignees_filter & set(parsed.assignees)):
+                        continue
+                    tasks.append(parsed)
+            except OSError as exc:
+                errors.append(f"markdown_tasks {vault.name}: {exc}")
+
+        results: list[CandidateProposal] = []
+        overdue_floor = now_dt - timedelta(days=14)
+        upcoming_horizon = now_dt + timedelta(hours=radar_cfg.upcoming_hours)
+
+        # 3a. Overdue active tasks & upcoming tasks lacking a reminder
+        timed_upcoming: list[ParsedMarkdownTask] = []
+        for t in tasks:
+            if t.due is None:
+                continue
+            due_str = t.due.astimezone(now_dt.tzinfo).strftime("%d.%m.%Y %H:%M")
+            if overdue_floor <= t.due < now_dt:
+                fp = fingerprint_text(f"md_overdue:{t.path.name}:{t.due.date().isoformat()}", strip_numbers=False)
+                results.append(CandidateProposal(
+                    fingerprint=fp,
+                    source="markdown_tasks",
+                    title=f"Überfällige Aufgabe: {format_preview_snippet(t.title, max_len=70)}",
+                    reason=f"Aktive Aufgabe in `{t.path.name}` war fällig am {due_str}.",
+                    suggested_action="Im Chat als erledigt markieren oder einen neuen Termin setzen.",
+                    match_text=f"overdue task {t.title} {t.path.name}",
+                ))
+            elif now_dt <= t.due <= upcoming_horizon:
+                timed_upcoming.append(t)
+                if not t.has_reminder or not t.notify:
+                    fp = fingerprint_text(f"md_noremind:{t.path.name}:{t.due.date().isoformat()}", strip_numbers=False)
+                    results.append(CandidateProposal(
+                        fingerprint=fp,
+                        source="markdown_tasks",
+                        title=f"Bevorstehender Termin ohne Erinnerung: {format_preview_snippet(t.title, max_len=65)}",
+                        reason=f"Fällig am {due_str} (`{t.path.name}`), aber ohne aktive Erinnerung (`remind_at`/`notify`).",
+                        suggested_action="Soll ich dafür eine rechtzeitige Erinnerung vor dem Termin anlegen?",
+                        match_text=f"upcoming task without reminder {t.title} {t.path.name}",
+                    ))
+
+        # 3b. Schedule clash detection within clash_window_minutes (WIRED test pattern from #158538)
+        timed_upcoming.sort(key=lambda item: item.due or now_dt)
+        clash_delta = timedelta(minutes=radar_cfg.clash_window_minutes)
+        for idx in range(len(timed_upcoming) - 1):
+            a = timed_upcoming[idx]
+            b = timed_upcoming[idx + 1]
+            assert a.due is not None and b.due is not None
+            diff = b.due - a.due
+            if timedelta(0) <= diff <= clash_delta and a.due.date() == b.due.date():
+                mins = int(diff.total_seconds() // 60)
+                t_a = a.due.astimezone(now_dt.tzinfo).strftime("%d.%m. %H:%M")
+                t_b = b.due.astimezone(now_dt.tzinfo).strftime("%H:%M")
+                pair_key = "|".join(sorted([a.path.name, b.path.name]))
+                fp = fingerprint_text(f"md_clash:{pair_key}:{a.due.date().isoformat()}", strip_numbers=False)
+                results.append(CandidateProposal(
+                    fingerprint=fp,
+                    source="markdown_tasks",
+                    title=f"Möglicher Termin-Konflikt: {format_preview_snippet(a.title, max_len=35)} & {format_preview_snippet(b.title, max_len=35)}",
+                    reason=f"„{a.title}“ ({t_a}) und „{b.title}“ ({t_b}) liegen nur {mins} Min. auseinander.",
+                    suggested_action="Prüfe Puffer/Fahrzeit oder verschiebe einen der beiden Termine.",
+                    match_text=f"clash conflict {a.title} {b.title}",
+                ))
+
+        return results, errors
+
+    # ── Source 4: optional read-only MCP allowlist ────────────────────────
 
     def _scan_mcp_sources(
         self, allowlist: tuple[str, ...],
@@ -440,16 +653,163 @@ class BackgroundRadar:
             ))
         return results, errors
 
-    def _format_notification_digest(self, created_ids: list[int]) -> str:
-        items = [self._store.get_proposal(pid) for pid in created_ids]
-        valid = [it for it in items if it is not None]
-        if not valid:
-            return ""
-        lines = [f"**hermes-proactive Radar ({len(valid)} neue Vorschläge):**"]
-        for it in valid:
-            lines.append(f"- `#{it['id']}` **{it['title']}** — {it['reason']}")
-        lines.append("Nutze `/proact inbox` zum Prüfen, Annehmen oder dauerhaft Ablehnen.")
-        return "\n".join(lines)
+
+# ── Helpers ───────────────────────────────────────────────────────────────
+
+
+def resolve_home_channel_origin(cfg: ProactiveConfig) -> Optional[dict[str, Any]]:
+    """Resolve a ``SessionSource.to_dict()`` origin dict for proactive gateway delivery.
+
+    Uses explicit config overrides first, then falls back to Hermes's public
+    ``gateway.config.load_gateway_config()`` home channels (e.g. ``TELEGRAM_HOME_CHANNEL``).
+    """
+    rcfg = cfg.background_radar
+    if rcfg.notify_platform and rcfg.notify_chat_id:
+        return {
+            "platform": rcfg.notify_platform,
+            "chat_id": rcfg.notify_chat_id,
+            "chat_type": "dm",
+            "user_id": rcfg.notify_user_id or rcfg.notify_chat_id,
+        }
+
+    try:
+        from gateway.config import load_gateway_config
+        gw = load_gateway_config()
+    except Exception:
+        return None
+
+    platforms = getattr(gw, "platforms", None) or {}
+    preferred = ([rcfg.notify_platform] if rcfg.notify_platform else []) + list(_PREFERRED_PLATFORMS)
+    seen: set[str] = set()
+    for pname in preferred:
+        if not pname or pname in seen:
+            continue
+        seen.add(pname)
+        # Platform dict may be keyed by Platform enum or str
+        pconf = None
+        for k, v in platforms.items():
+            key_str = str(getattr(k, "value", k)).lower()
+            if key_str == pname:
+                pconf = v
+                break
+        if pconf is None or not getattr(pconf, "enabled", False):
+            continue
+        hc = getattr(pconf, "home_channel", None)
+        chat_id = str(getattr(hc, "chat_id", "") or "").strip()
+        if not chat_id:
+            continue
+        return {
+            "platform": pname,
+            "chat_id": chat_id,
+            "chat_type": "dm",
+            "user_id": rcfg.notify_user_id or chat_id,
+        }
+    return None
+
+
+def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:
+    lines = [
+        "[hermes-proactive radar — read-only brief]",
+        "Melde dich kurz, freundlich und prägnant beim Nutzer mit genau diesen neuen Radar-Funden.",
+        "Nenne zu jedem Punkt kurz das „Warum?“ und biete an, bei Bedarf eine Aktion/Erinnerung anzulegen.",
+        "WICHTIG: Führe jetzt KEINE Schreib-, Sende- oder Cronjob-Tools aus — warte auf die Antwort des Nutzers.",
+        "",
+    ]
+    for it in proposals:
+        lines.append(
+            f"- #{it['id']} [{it['source']}] {it['title']}\n"
+            f"  Warum: {it['reason']}\n"
+            f"  Vorschlag: {it['suggested_action']}"
+        )
+    lines.append("")
+    lines.append("Hinweis ans Ende setzen (1 Zeile): Antworten mit „ja/mach das“ oder `/proact inbox decline <id>` zum dauerhaften Ablehnen.")
+    return "\n".join(lines)
+
+
+def _parse_markdown_task_file(path: Path, *, default_tz: Any) -> Optional[ParsedMarkdownTask]:
+    """Parse minimal YAML frontmatter from a Markdown file using Python stdlib only."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")[:4096]
+    except OSError:
+        return None
+    if not raw.startswith("---"):
+        return None
+    parts = raw.split("---", 2)
+    if len(parts) < 3:
+        return None
+    fm_lines = parts[1].splitlines()
+    fields: dict[str, Any] = {}
+    current_list_key: Optional[str] = None
+    for line in fm_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current_list_key:
+            val = stripped[2:].strip().strip("'\"")
+            if val:
+                fields.setdefault(current_list_key, []).append(val)
+            continue
+        if ":" in stripped:
+            key, val = stripped.split(":", 1)
+            k = key.strip().lower()
+            v = val.strip().strip("'\"")
+            if v == "":
+                fields[k] = []
+                current_list_key = k
+            else:
+                fields[k] = v
+                current_list_key = None
+
+    status = str(fields.get("status") or "").strip().lower()
+    if not status:
+        return None
+    title = str(fields.get("title") or path.stem).strip()
+    due = _parse_iso_datetime(fields.get("due"), default_tz=default_tz)
+    remind_val = fields.get("remind_at")
+    has_reminder = bool(isinstance(remind_val, str) and remind_val.strip() and remind_val.strip().lower() != "null")
+    notify_raw = str(fields.get("notify", "true")).strip().lower()
+    notify = notify_raw not in {"false", "0", "no", "off"}
+
+    raw_assignees = fields.get("assigned_to")
+    if isinstance(raw_assignees, list):
+        assignees = tuple(str(a).strip().lower() for a in raw_assignees if str(a).strip())
+    elif isinstance(raw_assignees, str) and raw_assignees.strip():
+        assignees = (raw_assignees.strip().lower(),)
+    else:
+        assignees = ()
+
+    return ParsedMarkdownTask(
+        path=path,
+        title=title,
+        status=status,
+        due=due,
+        has_reminder=has_reminder,
+        notify=notify,
+        assignees=assignees,
+    )
+
+
+def _parse_iso_datetime(raw: Any, *, default_tz: Any) -> Optional[datetime]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.lower() in {"null", "none"}:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=default_tz)
+    return dt
+
+
+def _mask_id(value: str) -> str:
+    if len(value) <= 4:
+        return value or "?"
+    return f"{value[:2]}…{value[-3:]}"
 
 
 def _was_handled_in_turn(
@@ -458,9 +818,6 @@ def _was_handled_in_turn(
     user_msg_id: int,
     trusted_prefixes: tuple[str, ...],
 ) -> bool:
-    """Return True if the assistant turn right after *user_msg_id* successfully scheduled or
-    saved a reminder via ``cronjob_manage`` or a trusted reminder tool (e.g. ``family-brain``).
-    """
     for mid, role, tool_name, content in messages:
         if mid <= user_msg_id:
             continue
