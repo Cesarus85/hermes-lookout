@@ -1,0 +1,141 @@
+"""hermes-proactive — All-in-one, cleanly toggleable proactivity plugin for Hermes Agent.
+
+Zero-residue contract:
+- Never mutates SOUL.md, MEMORY.md, USER.md, cron/jobs.json, state.db, or foreign config keys.
+- All runtime hooks, commands, and system-prompt sections live purely in memory and are
+  torn down automatically on plugin disable/unload.
+- All persistent plugin data lives exclusively under ``<HERMES_HOME>/plugin-data/hermes-proactive/``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from .commands import ProactiveController
+from .config import ProactiveConfig, read_config_from_ctx
+from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
+from .delivery_gate import DeliveryGate
+from .store import ProactiveStore
+
+__version__ = "0.1.0"
+
+
+def register(ctx: Any) -> None:
+    """Hermes plugin entry point."""
+    store = ProactiveStore()
+
+    def _get_config() -> ProactiveConfig:
+        return read_config_from_ctx(ctx)
+
+    def _set_mode(new_mode: str) -> None:
+        ctx.set_config("mode", new_mode)
+
+    def _in_cron() -> bool:
+        try:
+            return ctx.current_cron_execution() is not None
+        except Exception:
+            return False
+
+    def _surface() -> str:
+        try:
+            return str(ctx.session_surface() or "")
+        except Exception:
+            return ""
+
+    def _delegated_child() -> bool:
+        try:
+            return bool(ctx.in_delegated_child())
+        except Exception:
+            return False
+
+    def _profile_name() -> str:
+        try:
+            return str(ctx.profile_name or "default")
+        except Exception:
+            return "default"
+
+    guard = ConversationGuard(
+        store=store,
+        get_config=_get_config,
+        surface_provider=_surface,
+        in_cron_provider=_in_cron,
+        delegated_child_provider=_delegated_child,
+    )
+
+    gate = DeliveryGate(
+        store=store,
+        get_config=_get_config,
+        cron_execution_provider=lambda: ctx.current_cron_execution(),
+        delivery_platforms_provider=lambda job_id=None: ctx.cron_delivery_platforms(job_id),
+        tool_error_provider=lambda session_id: guard.has_observed_tool_error(session_id=session_id),
+    )
+
+    controller = ProactiveController(
+        store=store,
+        get_config=_get_config,
+        set_mode=_set_mode,
+        profile_name_provider=_profile_name,
+        on_clear_runtime=guard.clear_runtime_state,
+    )
+
+    # 1. System-prompt section (in-memory only; empty string in off/shadow/passive surfaces)
+    ctx.register_system_prompt_section(
+        PROACTIVE_GUIDANCE_SECTION_ID,
+        guard.build_system_prompt_section,
+        position="after_memory",
+        max_chars=1200,
+    )
+
+    # 2. Lifecycle hooks — NEVER use hold_stream=True so interactive chat streaming stays untouched
+    def _on_transform_llm_output(
+        *,
+        response_text: str = "",
+        session_id: str = "",
+        platform: str = "",
+        **_kwargs: Any,
+    ) -> Optional[str]:
+        try:
+            if _in_cron():
+                result = gate.transform_cron_output(
+                    response_text=response_text,
+                    session_id=session_id,
+                    platform=platform,
+                )
+                guard.reset_turn_flags(session_id=session_id)
+                return result
+            return guard.check_phantom_schedule(
+                response_text=response_text,
+                session_id=session_id,
+                platform=platform,
+            )
+        except Exception:
+            # Fail open: never break or withhold user replies on unexpected plugin errors.
+            return None
+
+    ctx.register_hook("on_session_start", guard.on_session_start)
+    ctx.register_hook("pre_tool_call", guard.on_pre_tool_call)
+    ctx.register_hook("post_tool_call", guard.on_post_tool_call)
+    ctx.register_hook("post_approval_response", guard.on_post_approval_response)
+    ctx.register_hook("transform_llm_output", _on_transform_llm_output, hold_stream=False)
+    ctx.register_hook("on_session_end", guard.on_session_end)
+
+    # 3. Interactive slash command & CLI subcommand
+    ctx.register_command(
+        "proactive",
+        controller.handle_slash,
+        description="Control hermes-proactive (status, mode, declines, repeats, budget, audit, doctor)",
+        args_hint="[status|mode|declines|repeats|budget|audit|doctor]",
+    )
+    ctx.register_cli_command(
+        "proactive",
+        help="Manage hermes-proactive (status, mode, doctor, audit, teardown)",
+        setup_fn=controller.setup_cli,
+        handler_fn=controller.handle_cli,
+    )
+
+    # 4. Clean teardown hook on plugin unload/disable
+    def _cleanup() -> None:
+        guard.clear_runtime_state()
+        store.close()
+
+    ctx.on_unload(_cleanup)

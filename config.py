@@ -1,0 +1,230 @@
+"""Typed configuration parsing for hermes-proactive.
+
+All defaults are deliberately conservative: the plugin starts in ``shadow`` mode
+so installing or enabling it never alters chat replies, prompts, or cron
+deliveries until the user explicitly switches to ``suggest`` or ``full``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional, Tuple
+
+VALID_MODES = frozenset({"off", "shadow", "suggest", "full"})
+
+# Surfaces where interactive scheduling prompts/cards must stay passive.
+PASSIVE_SURFACES = frozenset({
+    "api_server",
+    "api",
+    "cron",
+    "webhook",
+    "kanban",
+    "headless",
+    "oneshot",
+    "batch",
+})
+
+
+@dataclass(frozen=True)
+class QuietHours:
+    """Local clock window ``[start_minutes, end_minutes)`` in minutes since midnight."""
+
+    start_minutes: int
+    end_minutes: int
+    raw: str
+
+    def contains(self, hour: int, minute: int) -> bool:
+        now = (hour % 24) * 60 + (minute % 60)
+        if self.start_minutes == self.end_minutes:
+            return False
+        if self.start_minutes < self.end_minutes:
+            return self.start_minutes <= now < self.end_minutes
+        # Overnight window, e.g. 22:00-07:30
+        return now >= self.start_minutes or now < self.end_minutes
+
+
+def parse_quiet_hours(raw: Any) -> Optional[QuietHours]:
+    """Parse ``"HH:MM-HH:MM"`` into a :class:`QuietHours`, or ``None`` if empty/invalid."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.lower() in {"off", "none", "disabled"}:
+        return None
+    if "-" not in text:
+        return None
+    left, right = (part.strip() for part in text.split("-", 1))
+    start = _parse_hhmm(left)
+    end = _parse_hhmm(right)
+    if start is None or end is None or start == end:
+        return None
+    return QuietHours(start_minutes=start, end_minutes=end, raw=f"{left}-{right}")
+
+
+def _parse_hhmm(value: str) -> Optional[int]:
+    if ":" not in value:
+        return None
+    parts = value.split(":", 1)
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    h, m = int(parts[0]), int(parts[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return h * 60 + m
+
+
+@dataclass(frozen=True)
+class ConversationGuardConfig:
+    enabled: bool = True
+    inject_guidance: bool = True
+    require_approval_fallback: bool = True
+    duplicate_veto: bool = True
+    decline_veto: bool = True
+    phantom_claim_guard: bool = True
+    decline_expire_days: int = 30
+    similarity_threshold: float = 0.78
+
+
+@dataclass(frozen=True)
+class DeliveryGateConfig:
+    enabled: bool = True
+    daily_cap_per_target: int = 6
+    quiet_hours: Optional[QuietHours] = field(default_factory=lambda: parse_quiet_hours("22:00-07:30"))
+    repeat_threshold: int = 3
+    ignore_numbers_in_repeats: bool = True
+    max_hold_hours: int = 12
+    max_digest_items: int = 5
+    bypass_oneshots: bool = True
+
+
+@dataclass(frozen=True)
+class BackgroundRadarConfig:
+    """Reserved for v0.2 (read-only idle-task scanner); inactive in v0.1."""
+
+    enabled: bool = False
+    interval_hours: float = 12.0
+    min_idle_hours: float = 1.0
+    sources: Tuple[str, ...] = ()
+    mcp_allowlist: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProactiveConfig:
+    mode: str = "shadow"
+    conversation_guard: ConversationGuardConfig = field(default_factory=ConversationGuardConfig)
+    delivery_gate: DeliveryGateConfig = field(default_factory=DeliveryGateConfig)
+    background_radar: BackgroundRadarConfig = field(default_factory=BackgroundRadarConfig)
+    shadow_log_limit: int = 500
+
+    @property
+    def is_off(self) -> bool:
+        return self.mode == "off"
+
+    @property
+    def is_shadow(self) -> bool:
+        return self.mode == "shadow"
+
+    @property
+    def is_active(self) -> bool:
+        return self.mode in {"suggest", "full"}
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def _as_int(value: Any, default: int, *, minimum: int = 0, maximum: int = 10_000) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _as_float(value: Any, default: float, *, minimum: float = 0.0, maximum: float = 1.0) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveConfig:
+    """Build a validated :class:`ProactiveConfig` from raw plugin settings."""
+    data = _as_mapping(raw)
+    raw_mode = str(data.get("mode", "shadow") or "shadow").strip().lower()
+    mode = raw_mode if raw_mode in VALID_MODES else "shadow"
+
+    cg = _as_mapping(data.get("conversation_guard"))
+    conv = ConversationGuardConfig(
+        enabled=_as_bool(cg.get("enabled"), True),
+        inject_guidance=_as_bool(cg.get("inject_guidance"), True),
+        require_approval_fallback=_as_bool(cg.get("require_approval_fallback"), True),
+        duplicate_veto=_as_bool(cg.get("duplicate_veto"), True),
+        decline_veto=_as_bool(cg.get("decline_veto"), True),
+        phantom_claim_guard=_as_bool(cg.get("phantom_claim_guard"), True),
+        decline_expire_days=_as_int(cg.get("decline_expire_days"), 30, minimum=1, maximum=365),
+        similarity_threshold=_as_float(cg.get("similarity_threshold"), 0.78, minimum=0.5, maximum=0.99),
+    )
+
+    dg = _as_mapping(data.get("delivery_gate"))
+    raw_qh = dg.get("quiet_hours", "22:00-07:30")
+    quiet_hours = parse_quiet_hours(raw_qh) if raw_qh is not None else None
+    gate = DeliveryGateConfig(
+        enabled=_as_bool(dg.get("enabled"), True),
+        daily_cap_per_target=_as_int(dg.get("daily_cap_per_target"), 6, minimum=0, maximum=500),
+        quiet_hours=quiet_hours,
+        repeat_threshold=_as_int(dg.get("repeat_threshold"), 3, minimum=2, maximum=50),
+        ignore_numbers_in_repeats=_as_bool(dg.get("ignore_numbers_in_repeats"), True),
+        max_hold_hours=_as_int(dg.get("max_hold_hours"), 12, minimum=1, maximum=168),
+        max_digest_items=_as_int(dg.get("max_digest_items"), 5, minimum=1, maximum=25),
+        bypass_oneshots=_as_bool(dg.get("bypass_oneshots"), True),
+    )
+
+    br = _as_mapping(data.get("background_radar"))
+    sources = tuple(str(s).strip() for s in (br.get("sources") or ()) if str(s).strip())
+    allowlist = tuple(str(s).strip() for s in (br.get("mcp_allowlist") or ()) if str(s).strip())
+    radar = BackgroundRadarConfig(
+        enabled=_as_bool(br.get("enabled"), False),
+        interval_hours=_as_float(br.get("interval_hours"), 12.0, minimum=1.0, maximum=168.0),
+        min_idle_hours=_as_float(br.get("min_idle_hours"), 1.0, minimum=0.25, maximum=48.0),
+        sources=sources,
+        mcp_allowlist=allowlist,
+    )
+
+    shadow_log_limit = _as_int(data.get("shadow_log_limit"), 500, minimum=50, maximum=10_000)
+
+    return ProactiveConfig(
+        mode=mode,
+        conversation_guard=conv,
+        delivery_gate=gate,
+        background_radar=radar,
+        shadow_log_limit=shadow_log_limit,
+    )
+
+
+def read_config_from_ctx(ctx: Any) -> ProactiveConfig:
+    """Read live plugin settings from a Hermes ``PluginContext`` without mutating anything."""
+    raw = {
+        "mode": ctx.get_config("mode", "shadow"),
+        "conversation_guard": ctx.get_config("conversation_guard", {}),
+        "delivery_gate": ctx.get_config("delivery_gate", {}),
+        "background_radar": ctx.get_config("background_radar", {}),
+        "shadow_log_limit": ctx.get_config("shadow_log_limit", 500),
+    }
+    return load_proactive_config(raw)

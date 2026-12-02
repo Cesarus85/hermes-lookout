@@ -1,0 +1,224 @@
+"""Pure-stdlib normalization, fingerprinting, read-only cron snapshot, and
+phantom-schedule claim detection for hermes-proactive.
+
+Zero imports of private Hermes core modules: ``cron/jobs.json`` is only read
+with plain ``json.loads`` (never locked, never written).
+"""
+
+from __future__ import annotations
+
+from difflib import SequenceMatcher
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any, Mapping, Optional
+
+_WS_RE = re.compile(r"\s+")
+_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b")
+_DATE_DE_RE = re.compile(r"\b\d{1,2}\.\d{1,2}\.(?:\d{2,4})?\b")
+_DATE_SLASH_RE = re.compile(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b")
+_CLOCK_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|uhr)?\b", re.IGNORECASE)
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+_PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+# Interval canonicalization: "every 24h" == "every 1d" == "every 1440m"
+_EVERY_RE = re.compile(
+    r"^(?:every\s+)?(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)$",
+    re.IGNORECASE,
+)
+_UNIT_TO_SECONDS = {
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+    "w": 604800, "wk": 604800, "wks": 604800, "week": 604800, "weeks": 604800,
+}
+
+# Positive claim patterns: assistant asserts it ALREADY created/scheduled a job or reminder.
+_PHANTOM_CLAIM_PATTERNS = (
+    # German
+    re.compile(
+        r"\b(?:ich\s+habe|hab(?:e)?\s+ich|wurde(?:n)?|ist)\b[^.!?\n]{0,80}"
+        r"\b(?:erinnerung|reminder|cron(?:-?job)?|zeitplan|wecker|aufgabe|benachrichtigung|überwachung|watcher)\b[^.!?\n]{0,60}"
+        r"\b(?:angelegt|eingerichtet|erstellt|geplant|gespeichert|aktiviert|eingestellt|gesetzt)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:erinnerung|cron(?:-?job)?|reminder|benachrichtigung|watcher)\b[^.!?\n]{0,50}"
+        r"\b(?:wurde|ist)\s+(?:angelegt|eingerichtet|erstellt|geplant|gespeichert|aktiviert|gesetzt)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bich\s+(?:erinnere|melde)\s+(?:dich|mich)\s+(?:dann\s+)?(?:pünktlich|rechtzeitig|morgen|um\s+\d|am\s+\d|in\s+\d)\b",
+        re.IGNORECASE,
+    ),
+    # English
+    re.compile(
+        r"\b(?:i(?:'ve|\s+have)|it(?:'s|\s+has\s+been)|job\s+has\s+been|reminder\s+has\s+been)\b[^.!?\n]{0,60}"
+        r"\b(?:scheduled|set\s+up|created|saved|configured)\b[^.!?\n]{0,60}"
+        r"\b(?:reminder|cron(?:\s+job)?|job|alert|watcher|check-?in|follow-?up)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:reminder|cron(?:\s+job)?|scheduled\s+job|alert|watcher)\b[^.!?\n]{0,40}"
+        r"\b(?:is|has\s+been)\s+(?:set|scheduled|created|saved|active)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bi(?:'ll|\s+will)\s+(?:remind|ping|notify)\s+you\s+(?:at\s+\d|tomorrow|on\s+(?:mon|tue|wed|thu|fri|sat|sun)|in\s+\d)\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Negations / conditional offers that must NOT trigger the phantom-claim guard.
+_PHANTOM_NEGATION_PATTERNS = (
+    re.compile(r"\b(?:soll\s+ich|möchtest\s+du|willst\s+du|kann\s+ich|würde\s+ich|könnte\s+ich)\b", re.IGNORECASE),
+    re.compile(r"\b(?:nicht\s+(?:angelegt|erstellt|geplant|eingerichtet|gespeichert)|kein(?:e|en)?\s+(?:erinnerung|cron|job)\s+(?:angelegt|erstellt|geplant))\b", re.IGNORECASE),
+    re.compile(r"\b(?:konnte\s+nicht|fehlgeschlagen|abgelehnt|bereits\s+vorhanden|schon\s+vorhanden)\b", re.IGNORECASE),
+    re.compile(r"\b(?:would\s+you\s+like\s+me\s+to|should\s+i|want\s+me\s+to|i\s+can\s+schedule|i\s+could\s+set)\b", re.IGNORECASE),
+    re.compile(r"\b(?:did\s+not\s+schedule|didn't\s+schedule|haven't\s+scheduled|not\s+scheduled|no\s+job\s+was\s+created|failed\s+to\s+schedule|already\s+exists)\b", re.IGNORECASE),
+)
+
+_SILENT_MARKER_RE = re.compile(r"^\s*\[?\s*SILENT\s*\]?\s*$", re.IGNORECASE)
+_FAILURE_MARKER_RE = re.compile(r"\[CRON_FAILURE\]", re.IGNORECASE)
+
+
+def normalize_text(text: str, *, strip_numbers: bool = True) -> str:
+    """Normalize text for stable similarity and repeat comparisons."""
+    if not text:
+        return ""
+    out = text.lower().strip()
+    if strip_numbers:
+        out = _UUID_RE.sub(" ", out)
+        out = _ISO_TS_RE.sub(" ", out)
+        out = _DATE_DE_RE.sub(" ", out)
+        out = _DATE_SLASH_RE.sub(" ", out)
+        out = _CLOCK_RE.sub(" ", out)
+        out = _NUMBER_RE.sub(" ", out)
+    out = _PUNCT_RE.sub(" ", out)
+    out = _WS_RE.sub(" ", out).strip()
+    return out
+
+
+def fingerprint_text(text: str, *, strip_numbers: bool = True) -> str:
+    """Return a SHA-256 hex digest of normalized text."""
+    norm = normalize_text(text, strip_numbers=strip_numbers)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def canonicalize_schedule(schedule: Any) -> str:
+    """Normalize schedule strings or dict records into a comparable canonical key."""
+    if isinstance(schedule, Mapping):
+        kind = str(schedule.get("kind") or "").lower().strip()
+        if kind == "interval":
+            minutes = schedule.get("minutes")
+            if isinstance(minutes, (int, float)) and minutes > 0:
+                return f"interval:{int(round(minutes * 60))}s"
+        if kind == "cron" and schedule.get("expr"):
+            return "cron:" + _WS_RE.sub(" ", str(schedule["expr"]).strip())
+        if kind == "once" and schedule.get("run_at"):
+            return "once:" + str(schedule["run_at"]).strip()
+        display = schedule.get("display")
+        if display:
+            return canonicalize_schedule(str(display))
+        return ""
+
+    if not isinstance(schedule, str):
+        return ""
+    text = _WS_RE.sub(" ", schedule.strip().lower())
+    if not text:
+        return ""
+    m = _EVERY_RE.match(text)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2).lower()
+        seconds = amount * _UNIT_TO_SECONDS[unit]
+        return f"interval:{seconds}s"
+    parts = text.split(" ")
+    if len(parts) == 5:
+        return "cron:" + " ".join(parts)
+    if text.startswith("in "):
+        return "relative:" + text[3:].strip()
+    return text
+
+
+def text_similarity(a: str, b: str) -> float:
+    """Compute a bounded token/sequence similarity score in ``[0.0, 1.0]``."""
+    na = normalize_text(a, strip_numbers=True)
+    nb = normalize_text(b, strip_numbers=True)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    # Combine character sequence ratio and Jaccard token overlap for robust short-text matching.
+    seq_ratio = SequenceMatcher(None, na, nb).ratio()
+    ta = set(na.split())
+    tb = set(nb.split())
+    union = ta | tb
+    jaccard = (len(ta & tb) / len(union)) if union else 0.0
+    return max(seq_ratio, 0.5 * seq_ratio + 0.5 * jaccard)
+
+
+def is_silent_response(text: str) -> bool:
+    return bool(text and _SILENT_MARKER_RE.match(text))
+
+
+def is_failure_response(text: str) -> bool:
+    return bool(text and _FAILURE_MARKER_RE.search(text))
+
+
+def detect_phantom_schedule_claim(text: str) -> Optional[str]:
+    """Return the matched sentence if *text* asserts a scheduled job was created.
+
+    Explicitly ignores conditional offers ("Soll ich …?", "Would you like me to …?")
+    and negative statements ("nicht angelegt", "did not schedule").
+    """
+    if not text or len(text.strip()) < 12:
+        return None
+    # Inspect sentence-by-sentence so a question in one sentence doesn't mask a claim in another,
+    # while a negation inside the same sentence suppresses false positives.
+    sentences = re.split(r"(?<=[.!?\n])\s+", text.strip())
+    for sentence in sentences:
+        s = sentence.strip()
+        if not s or s.endswith("?"):
+            continue
+        if any(neg.search(s) for neg in _PHANTOM_NEGATION_PATTERNS):
+            continue
+        for pat in _PHANTOM_CLAIM_PATTERNS:
+            if pat.search(s):
+                return s[:180]
+    return None
+
+
+def read_cron_jobs_snapshot(hermes_home: Path) -> list[dict[str, Any]]:
+    """Read ``<HERMES_HOME>/cron/jobs.json`` strictly read-only. Never locks or writes."""
+    jobs_path = hermes_home / "cron" / "jobs.json"
+    try:
+        if not jobs_path.is_file():
+            return []
+        raw = json.loads(jobs_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if isinstance(raw, list):
+        return [j for j in raw if isinstance(j, dict)]
+    if isinstance(raw, dict):
+        items = raw.get("jobs")
+        if isinstance(items, list):
+            return [j for j in items if isinstance(j, dict)]
+    return []
+
+
+def is_oneshot_job_record(job: Mapping[str, Any]) -> bool:
+    """Return True if a stored cron job record represents a one-shot job."""
+    sched = job.get("schedule")
+    if isinstance(sched, Mapping) and str(sched.get("kind") or "").lower() == "once":
+        return True
+    repeat = job.get("repeat")
+    if isinstance(repeat, Mapping):
+        if repeat.get("times") == 1:
+            return True
+    elif repeat == 1 or str(repeat or "").strip().lower() == "once":
+        return True
+    return False

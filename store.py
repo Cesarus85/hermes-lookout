@@ -1,0 +1,688 @@
+"""Isolated SQLite storage for hermes-proactive.
+
+All persistent data lives strictly under ``<HERMES_HOME>/plugin-data/hermes-proactive/``.
+No other profile files are ever created or modified.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import threading
+import time
+from typing import Any, Optional
+
+from .normalize import normalize_text, text_similarity
+
+PLUGIN_STORAGE_NAME = "hermes-proactive"
+DB_FILENAME = "ledger.db"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS declines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    schedule_norm TEXT NOT NULL,
+    prompt_norm TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'user_denied',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_declines_active
+    ON declines (expires_at, target_key, fingerprint);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_key TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    state TEXT NOT NULL,          -- held | sent | expired
+    reason TEXT NOT NULL,         -- ok | cap | quiet | digest_flushed | max_hold_age
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    sent_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_target_state
+    ON deliveries (target_key, state, created_at);
+
+CREATE TABLE IF NOT EXISTS repeat_streaks (
+    job_id TEXT PRIMARY KEY,
+    job_name TEXT NOT NULL,
+    last_fingerprint TEXT NOT NULL,
+    streak_count INTEGER NOT NULL,
+    notice_sent INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS created_jobs_audit (
+    job_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    schedule TEXT NOT NULL,
+    deliver TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shadow_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    job_id TEXT NOT NULL DEFAULT '',
+    target_key TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_shadow_events_time
+    ON shadow_events (created_at);
+"""
+
+
+@dataclass(frozen=True)
+class HeldItem:
+    id: int
+    job_id: str
+    job_name: str
+    reason: str
+    body: str
+    created_at: int
+
+
+@dataclass(frozen=True)
+class DeliveryDecision:
+    action: str               # "deliver" | "hold"
+    reason: str               # "ok" | "cap" | "quiet"
+    sent_today: int
+    held_items: tuple[HeldItem, ...]
+    expired_count: int
+
+
+def resolve_default_data_dir() -> Path:
+    """Resolve the official Hermes plugin data directory via public API."""
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+        path = plugin_data_dir(PLUGIN_STORAGE_NAME)
+    except Exception:
+        hermes_home = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
+        path = hermes_home / "plugin-data" / PLUGIN_STORAGE_NAME
+        path.mkdir(parents=True, exist_ok=True)
+    _chmod_safe(path, 0o700)
+    return path
+
+
+def _chmod_safe(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+class ProactiveStore:
+    """Thread-safe, profile-isolated SQLite ledger for hermes-proactive."""
+
+    def __init__(self, data_dir: Optional[Path] = None) -> None:
+        self._explicit_dir = Path(data_dir) if data_dir is not None else None
+        self._lock = threading.RLock()
+        self._conn: Optional[sqlite3.Connection] = None
+        self._active_dir: Optional[Path] = None
+
+    @property
+    def data_dir(self) -> Path:
+        if self._explicit_dir is not None:
+            self._explicit_dir.mkdir(parents=True, exist_ok=True)
+            _chmod_safe(self._explicit_dir, 0o700)
+            return self._explicit_dir
+        return resolve_default_data_dir()
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / DB_FILENAME
+
+    def _connect(self) -> sqlite3.Connection:
+        with self._lock:
+            target_dir = self.data_dir
+            if self._conn is not None and self._active_dir == target_dir:
+                return self._conn
+            self.close()
+            db_file = target_dir / DB_FILENAME
+            conn: Optional[sqlite3.Connection] = None
+            if self._explicit_dir is None:
+                try:
+                    from plugins.plugin_storage import plugin_db
+                    conn = plugin_db(PLUGIN_STORAGE_NAME, DB_FILENAME)
+                except Exception:
+                    conn = None
+            if conn is None:
+                conn = sqlite3.connect(
+                    str(db_file),
+                    timeout=5.0,
+                    isolation_level=None,  # explicit BEGIN IMMEDIATE control
+                    check_same_thread=False,
+                )
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    conn.execute("PRAGMA busy_timeout=5000")
+                except sqlite3.DatabaseError:
+                    pass
+            else:
+                conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            conn.executescript(_SCHEMA_SQL)
+            _chmod_safe(db_file, 0o600)
+            self._conn = conn
+            self._active_dir = target_dir
+            return conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                self._active_dir = None
+
+    def purge_data_dir(self) -> bool:
+        """Close DB and delete the plugin's entire data directory. Returns True if removed."""
+        with self._lock:
+            target_dir = self._explicit_dir or self._active_dir
+            if target_dir is None:
+                try:
+                    from hermes_constants import get_hermes_home
+                    candidate = get_hermes_home() / "plugin-data" / PLUGIN_STORAGE_NAME
+                except Exception:
+                    candidate = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser() / "plugin-data" / PLUGIN_STORAGE_NAME
+                target_dir = candidate
+            self.close()
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=False)
+                return True
+            return False
+
+    # ── Declines ──────────────────────────────────────────────────────────
+
+    def record_decline(
+        self,
+        *,
+        fingerprint: str,
+        target_key: str,
+        schedule_norm: str,
+        prompt_norm: str,
+        summary: str,
+        expire_days: int = 30,
+        reason: str = "user_denied",
+        now_ts: Optional[int] = None,
+    ) -> int:
+        now = int(time.time() if now_ts is None else now_ts)
+        expires = now + max(1, expire_days) * 86400
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO declines
+                        (fingerprint, target_key, schedule_norm, prompt_norm, summary, reason, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (fingerprint, target_key, schedule_norm, prompt_norm, summary[:200], reason, now, expires),
+                )
+                conn.execute("COMMIT")
+                return int(cur.lastrowid)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def find_matching_decline(
+        self,
+        *,
+        fingerprint: str,
+        prompt_text: str,
+        target_key: str,
+        similarity_threshold: float = 0.78,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        now = int(time.time() if now_ts is None else now_ts)
+        norm_prompt = normalize_text(prompt_text, strip_numbers=True)
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT id, fingerprint, target_key, schedule_norm, prompt_norm, summary, reason, created_at, expires_at
+                FROM declines
+                WHERE expires_at > ?
+                ORDER BY created_at DESC
+                LIMIT 200
+                """,
+                (now,),
+            ).fetchall()
+
+        for row in rows:
+            # Match same target or wildcard/unspecified target.
+            row_target = row["target_key"]
+            if target_key and row_target and target_key != row_target and "*" not in {target_key, row_target}:
+                continue
+            if row["fingerprint"] == fingerprint:
+                return dict(row)
+            if norm_prompt and row["prompt_norm"]:
+                if text_similarity(norm_prompt, row["prompt_norm"]) >= similarity_threshold:
+                    return dict(row)
+        return None
+
+    def list_declines(self, *, include_expired: bool = False, now_ts: Optional[int] = None) -> list[dict[str, Any]]:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            if include_expired:
+                rows = conn.execute(
+                    "SELECT * FROM declines ORDER BY created_at DESC LIMIT 100"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM declines WHERE expires_at > ? ORDER BY created_at DESC LIMIT 100",
+                    (now,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def forget_decline(self, decline_id: int) -> bool:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM declines WHERE id = ?", (decline_id,))
+                conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def clear_declines(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM declines")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # ── Repeat streaks ────────────────────────────────────────────────────
+
+    def record_repeat_observation(
+        self,
+        *,
+        job_id: str,
+        job_name: str,
+        fingerprint: str,
+        threshold: int,
+        now_ts: Optional[int] = None,
+    ) -> tuple[int, bool]:
+        """Update the repeat streak for *job_id*.
+
+        Returns ``(streak_count, should_append_notice)``.
+        """
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT last_fingerprint, streak_count, notice_sent FROM repeat_streaks WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is not None and row["last_fingerprint"] == fingerprint:
+                    streak = int(row["streak_count"]) + 1
+                    already_notified = bool(row["notice_sent"])
+                else:
+                    streak = 1
+                    already_notified = False
+                should_notify = (streak == threshold) and not already_notified
+                notice_flag = 1 if (already_notified or should_notify) else 0
+                conn.execute(
+                    """
+                    INSERT INTO repeat_streaks (job_id, job_name, last_fingerprint, streak_count, notice_sent, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        job_name = excluded.job_name,
+                        last_fingerprint = excluded.last_fingerprint,
+                        streak_count = excluded.streak_count,
+                        notice_sent = excluded.notice_sent,
+                        updated_at = excluded.updated_at
+                    """,
+                    (job_id, job_name[:120], fingerprint, streak, notice_flag, now),
+                )
+                conn.execute("COMMIT")
+                return streak, should_notify
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reset_repeat_streak(self, job_id: Optional[str] = None) -> int:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if job_id:
+                    cur = conn.execute("DELETE FROM repeat_streaks WHERE job_id = ?", (job_id,))
+                else:
+                    cur = conn.execute("DELETE FROM repeat_streaks")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_repeat_streaks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT * FROM repeat_streaks ORDER BY streak_count DESC, updated_at DESC LIMIT 50"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ── Per-target delivery budget & held digest ──────────────────────────
+
+    def evaluate_delivery(
+        self,
+        *,
+        target_key: str,
+        job_id: str,
+        job_name: str,
+        body: str,
+        daily_cap: int,
+        is_quiet: bool,
+        max_hold_hours: int,
+        max_digest_items: int,
+        local_day_start_ts: int,
+        commit_changes: bool = True,
+        now_ts: Optional[int] = None,
+    ) -> DeliveryDecision:
+        """Atomically evaluate daily budget and quiet hours for *target_key*.
+
+        When ``commit_changes=False`` (used in ``shadow`` mode), evaluates the
+        exact decision without mutating the ledger.
+        """
+        now = int(time.time() if now_ts is None else now_ts)
+        expire_cutoff = now - max(1, max_hold_hours) * 3600
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                expired_count = 0
+                if commit_changes:
+                    exp_cur = conn.execute(
+                        """
+                        UPDATE deliveries
+                        SET state = 'expired', reason = 'max_hold_age'
+                        WHERE target_key = ? AND state = 'held' AND created_at < ?
+                        """,
+                        (target_key, expire_cutoff),
+                    )
+                    expired_count = int(exp_cur.rowcount)
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM deliveries WHERE target_key = ? AND state = 'held' AND created_at < ?",
+                        (target_key, expire_cutoff),
+                    ).fetchone()
+                    expired_count = int(row["c"]) if row else 0
+
+                sent_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM deliveries
+                    WHERE target_key = ? AND state = 'sent' AND reason = 'ok' AND sent_at >= ?
+                    """,
+                    (target_key, local_day_start_ts),
+                ).fetchone()
+                sent_today = int(sent_row["c"]) if sent_row else 0
+
+                hold_reason: Optional[str] = None
+                if is_quiet:
+                    hold_reason = "quiet"
+                elif daily_cap > 0 and sent_today >= daily_cap:
+                    hold_reason = "cap"
+
+                if hold_reason is not None:
+                    if commit_changes:
+                        conn.execute(
+                            """
+                            INSERT INTO deliveries
+                                (target_key, job_id, job_name, state, reason, body, created_at, sent_at)
+                            VALUES (?, ?, ?, 'held', ?, ?, ?, NULL)
+                            """,
+                            (target_key, job_id, job_name[:120], hold_reason, body[:2000], now),
+                        )
+                        conn.execute("COMMIT")
+                    else:
+                        conn.execute("ROLLBACK")
+                    return DeliveryDecision(
+                        action="hold",
+                        reason=hold_reason,
+                        sent_today=sent_today,
+                        held_items=(),
+                        expired_count=expired_count,
+                    )
+
+                held_rows = conn.execute(
+                    """
+                    SELECT id, job_id, job_name, reason, body, created_at
+                    FROM deliveries
+                    WHERE target_key = ? AND state = 'held' AND created_at >= ?
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                    """,
+                    (target_key, expire_cutoff, max(1, max_digest_items)),
+                ).fetchall()
+                held_items = tuple(
+                    HeldItem(
+                        id=int(r["id"]),
+                        job_id=str(r["job_id"]),
+                        job_name=str(r["job_name"]),
+                        reason=str(r["reason"]),
+                        body=str(r["body"]),
+                        created_at=int(r["created_at"]),
+                    )
+                    for r in held_rows
+                )
+
+                if commit_changes:
+                    conn.execute(
+                        """
+                        INSERT INTO deliveries
+                            (target_key, job_id, job_name, state, reason, body, created_at, sent_at)
+                        VALUES (?, ?, ?, 'sent', 'ok', ?, ?, ?)
+                        """,
+                        (target_key, job_id, job_name[:120], body[:400], now, now),
+                    )
+                    if held_items:
+                        ids = [item.id for item in held_items]
+                        placeholders = ",".join("?" for _ in ids)
+                        conn.execute(
+                            f"UPDATE deliveries SET state = 'sent', reason = 'digest_flushed', sent_at = ? "
+                            f"WHERE id IN ({placeholders})",
+                            [now, *ids],
+                        )
+                    conn.execute("COMMIT")
+                else:
+                    conn.execute("ROLLBACK")
+
+                return DeliveryDecision(
+                    action="deliver",
+                    reason="ok",
+                    sent_today=sent_today + (1 if commit_changes else 0),
+                    held_items=held_items,
+                    expired_count=expired_count,
+                )
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reset_budget_today(self, local_day_start_ts: int) -> int:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "DELETE FROM deliveries WHERE (state = 'sent' AND sent_at >= ?) OR state = 'held'",
+                    (local_day_start_ts,),
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # ── Audit & Shadow log ────────────────────────────────────────────────
+
+    def record_created_job(
+        self,
+        *,
+        job_id: str,
+        name: str,
+        schedule: str,
+        deliver: str,
+        session_id: str,
+        now_ts: Optional[int] = None,
+    ) -> None:
+        if not job_id:
+            return
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO created_jobs_audit
+                        (job_id, name, schedule, deliver, session_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (job_id, name[:160], schedule[:120], deliver[:120], session_id[:120], now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_created_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT * FROM created_jobs_audit ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def log_shadow_event(
+        self,
+        *,
+        kind: str,
+        summary: str,
+        session_id: str = "",
+        job_id: str = "",
+        target_key: str = "",
+        detail: Optional[dict[str, Any]] = None,
+        limit: int = 500,
+        now_ts: Optional[int] = None,
+    ) -> None:
+        now = int(time.time() if now_ts is None else now_ts)
+        detail_json = json.dumps(detail or {}, ensure_ascii=False)[:1000]
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO shadow_events
+                        (created_at, kind, session_id, job_id, target_key, summary, detail_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (now, kind[:64], session_id[:120], job_id[:120], target_key[:120], summary[:300], detail_json),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM shadow_events
+                    WHERE id NOT IN (
+                        SELECT id FROM shadow_events ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (max(50, limit),),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_shadow_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT * FROM shadow_events ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 200)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def summary_stats(self, local_day_start_ts: int, now_ts: Optional[int] = None) -> dict[str, Any]:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            active_declines = int(
+                conn.execute("SELECT COUNT(*) FROM declines WHERE expires_at > ?", (now,)).fetchone()[0]
+            )
+            held_now = int(
+                conn.execute("SELECT COUNT(*) FROM deliveries WHERE state = 'held'").fetchone()[0]
+            )
+            expired_total = int(
+                conn.execute("SELECT COUNT(*) FROM deliveries WHERE state = 'expired'").fetchone()[0]
+            )
+            sent_by_target = {
+                str(r["target_key"]): int(r["c"])
+                for r in conn.execute(
+                    """
+                    SELECT target_key, COUNT(*) AS c FROM deliveries
+                    WHERE state = 'sent' AND reason = 'ok' AND sent_at >= ?
+                    GROUP BY target_key
+                    """,
+                    (local_day_start_ts,),
+                ).fetchall()
+            }
+            active_streaks = int(
+                conn.execute("SELECT COUNT(*) FROM repeat_streaks WHERE streak_count >= 2").fetchone()[0]
+            )
+            created_jobs = int(
+                conn.execute("SELECT COUNT(*) FROM created_jobs_audit").fetchone()[0]
+            )
+            shadow_counts = {
+                str(r["kind"]): int(r["c"])
+                for r in conn.execute(
+                    "SELECT kind, COUNT(*) AS c FROM shadow_events GROUP BY kind"
+                ).fetchall()
+            }
+            return {
+                "active_declines": active_declines,
+                "held_deliveries": held_now,
+                "expired_deliveries": expired_total,
+                "sent_today_by_target": sent_by_target,
+                "active_repeat_streaks": active_streaks,
+                "tracked_created_jobs": created_jobs,
+                "shadow_events_by_kind": shadow_counts,
+            }
+
+
+def local_day_start_timestamp(now: Optional[datetime] = None) -> int:
+    """Return Unix timestamp for 00:00:00 of the current local day."""
+    current = now if now is not None else datetime.now().astimezone()
+    midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(midnight.timestamp())
+
+
+def format_timestamp(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")

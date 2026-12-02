@@ -1,0 +1,42 @@
+manifest_version: 2
+name: hermes-proactive
+version: "0.1.0"
+label: "Hermes Proactive"
+description: >-
+  All-in-one, cleanly toggleable proactivity layer for Hermes Agent based on
+  NousResearch/hermes-agent#158538. Adds evaluated conversational scheduling
+  guidance, duplicate/decline memory, local-model phantom-schedule detection,
+  and an anti-noise delivery gate (repeat suppression, quiet hours, per-target
+  daily budget with held digests) for agent-backed cron runs. Starts in
+  non-intrusive shadow mode, never mutates SOUL.md, MEMORY.md, cron/jobs.json,
+  or foreign config keys, and leaves profiles pristine on disable or teardown.
+author: "Stefan Maier (Cesarus85)"
+license: MIT
+requires_hermes: ">=0.23.0"
+kind: standalone
+tags:
+  - proactivity
+  - cron
+  - automation
+  - anti-noise
+provides_hooks:
+  - on_session_start
+  - pre_tool_call
+  - post_tool_call
+  - post_approval_response
+  - transform_llm_output
+  - on_session_end
+config_schema:
+  mode:
+    type: string
+    default: shadow
+    description: "Operating mode: off | shadow | suggest | full"
+  conversation_guard:
+    type: object
+    description: "Conversational proactive scheduling, duplicate/decline veto, and phantom-schedule guard."
+  delivery_gate:
+    type: object
+    description: "Anti-noise gate for agent-backed cron runs (daily budget, quiet hours, repeat suppression)."
+  background_radar:
+    type: object
+    description: "Reserved opt-in configuration for v0.2 read-only background scanner (disabled in v0.1)."
