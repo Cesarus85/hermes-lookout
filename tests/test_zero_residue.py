@@ -124,7 +124,7 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 pre_tool = ctx.hooks["pre_tool_call"][0][0]
                 post_approval = ctx.hooks["post_approval_response"][0][0]
                 transform = ctx.hooks["transform_llm_output"][0][0]
-                slash = ctx.commands["proactive"]
+                slash = ctx.commands["proact"]
 
                 # Trigger shadow log
                 self.assertIsNone(

@@ -101,7 +101,7 @@ class ProactiveController:
         if action == "clear":
             count = self._store.clear_declines()
             return f"{count} gemerkte Ablehnung(en) gelöscht."
-        return "Nutzung: `/proactive declines [list | forget <id> | clear]`"
+        return "Nutzung: `/proact declines [list | forget <id> | clear]`"
 
     def _handle_repeats(self, args: list[str]) -> str:
         if not args or args[0].lower() == "list":
@@ -117,7 +117,7 @@ class ProactiveController:
             job_id = args[1] if len(args) >= 2 else None
             count = self._store.reset_repeat_streak(job_id)
             return f"Repeat-Streak zurückgesetzt ({count} Eintrag/Einträge)."
-        return "Nutzung: `/proactive repeats [list | reset [job_id]]`"
+        return "Nutzung: `/proact repeats [list | reset [job_id]]`"
 
     def _handle_budget(self, args: list[str]) -> str:
         day_start = local_day_start_timestamp()
@@ -231,14 +231,14 @@ class ProactiveController:
 
     def _format_help(self) -> str:
         return "\n".join([
-            "**`/proactive` Befehle:**",
-            "- `/proactive status` — aktueller Status & Zähler",
-            "- `/proactive mode <off|shadow|suggest|full>` — Modus umschalten",
-            "- `/proactive declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
-            "- `/proactive repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
-            "- `/proactive budget [reset]` — Tagesbudget & zurückgestellte Updates",
-            "- `/proactive audit [N]` — letzte Shadow-Einträge",
-            "- `/proactive doctor` — Diagnose & Core-Seams",
+            "**`/proact` Befehle:**",
+            "- `/proact status` — aktueller Status & Zähler",
+            "- `/proact mode <off|shadow|suggest|full>` — Modus umschalten",
+            "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
+            "- `/proact repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
+            "- `/proact budget [reset]` — Tagesbudget & zurückgestellte Updates",
+            "- `/proact audit [N]` — letzte Shadow-Einträge",
+            "- `/proact doctor` — Diagnose & Core-Seams",
         ])
 
     # ── CLI subcommand (hermes proactive ...) ─────────────────────────────

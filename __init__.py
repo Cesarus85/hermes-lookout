@@ -17,7 +17,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 def register(ctx: Any) -> None:
@@ -119,9 +119,9 @@ def register(ctx: Any) -> None:
     ctx.register_hook("transform_llm_output", _on_transform_llm_output, hold_stream=False)
     ctx.register_hook("on_session_end", guard.on_session_end)
 
-    # 3. Interactive slash command & CLI subcommand
+    # 3. Interactive slash command (/proact avoids built-in /proactive alias) & CLI subcommand
     ctx.register_command(
-        "proactive",
+        "proact",
         controller.handle_slash,
         description="Control hermes-proactive (status, mode, declines, repeats, budget, audit, doctor)",
         args_hint="[status|mode|declines|repeats|budget|audit|doctor]",
