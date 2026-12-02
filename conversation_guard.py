@@ -230,6 +230,7 @@ class ConversationGuard:
             declined = self._store.find_matching_decline(
                 fingerprint=fp,
                 prompt_text=material_text,
+                summary_text=summary,
                 target_key=target_key,
                 similarity_threshold=cfg.conversation_guard.similarity_threshold,
             )

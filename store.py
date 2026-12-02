@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from .normalize import normalize_text, text_similarity
+from .normalize import normalize_text, text_similarity, token_overlap_score
 
 PLUGIN_STORAGE_NAME = "hermes-proactive"
 DB_FILENAME = "ledger.db"
@@ -81,6 +81,20 @@ CREATE TABLE IF NOT EXISTS shadow_events (
 );
 CREATE INDEX IF NOT EXISTS idx_shadow_events_time
     ON shadow_events (created_at);
+
+CREATE TABLE IF NOT EXISTS proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL,             -- cron_health | recent_sessions | mcp:<server>
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL,             -- explicit "Warum?" explanation
+    suggested_action TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proposals_state
+    ON proposals (state, created_at);
 """
 
 
@@ -246,7 +260,8 @@ class ProactiveStore:
         *,
         fingerprint: str,
         prompt_text: str,
-        target_key: str,
+        summary_text: str = "",
+        target_key: str = "",
         similarity_threshold: float = 0.78,
         now_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
@@ -272,8 +287,14 @@ class ProactiveStore:
                 continue
             if row["fingerprint"] == fingerprint:
                 return dict(row)
+            if summary_text and row["summary"]:
+                if text_similarity(summary_text, row["summary"]) >= similarity_threshold:
+                    return dict(row)
             if norm_prompt and row["prompt_norm"]:
                 if text_similarity(norm_prompt, row["prompt_norm"]) >= similarity_threshold:
+                    return dict(row)
+                # Length-invariant overlap catches a short re-proposal matching a verbose declined prompt
+                if token_overlap_score(prompt_text, row["prompt_norm"]) >= 0.72:
                     return dict(row)
         return None
 
@@ -630,12 +651,112 @@ class ProactiveStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    # ── Proposals Inbox (v0.2 Read-Only Background Scanner) ───────────────
+
+    def upsert_proposal(
+        self,
+        *,
+        fingerprint: str,
+        source: str,
+        title: str,
+        reason: str,
+        suggested_action: str,
+        now_ts: Optional[int] = None,
+    ) -> Optional[int]:
+        """Insert a new open proposal if *fingerprint* has not been seen before.
+
+        Returns the new proposal id, or ``None`` if an identical proposal already exists
+        (whether open, accepted, dismissed, or declined).
+        """
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT id FROM proposals WHERE fingerprint = ?",
+                    (fingerprint,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("ROLLBACK")
+                    return None
+                cur = conn.execute(
+                    """
+                    INSERT INTO proposals
+                        (fingerprint, source, title, reason, suggested_action, state, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'open', ?, ?)
+                    """,
+                    (
+                        fingerprint[:64],
+                        source[:64],
+                        title[:180],
+                        reason[:280],
+                        suggested_action[:280],
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return int(cur.lastrowid)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_proposals(self, *, state: Optional[str] = "open", limit: int = 25) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            if state:
+                rows = conn.execute(
+                    "SELECT * FROM proposals WHERE state = ? ORDER BY created_at DESC LIMIT ?",
+                    (state, max(1, min(limit, 100))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM proposals ORDER BY created_at DESC LIMIT ?",
+                    (max(1, min(limit, 100)),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_proposal(self, proposal_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def set_proposal_state(self, proposal_id: int, new_state: str, *, now_ts: Optional[int] = None) -> Optional[dict[str, Any]]:
+        if new_state not in {"open", "accepted", "dismissed", "declined"}:
+            raise ValueError(f"invalid proposal state: {new_state!r}")
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                conn.execute(
+                    "UPDATE proposals SET state = ?, updated_at = ? WHERE id = ?",
+                    (new_state, now, proposal_id),
+                )
+                conn.execute("COMMIT")
+                updated = dict(row)
+                updated["state"] = new_state
+                updated["updated_at"] = now
+                return updated
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def summary_stats(self, local_day_start_ts: int, now_ts: Optional[int] = None) -> dict[str, Any]:
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             conn = self._connect()
             active_declines = int(
                 conn.execute("SELECT COUNT(*) FROM declines WHERE expires_at > ?", (now,)).fetchone()[0]
+            )
+            open_proposals = int(
+                conn.execute("SELECT COUNT(*) FROM proposals WHERE state = 'open'").fetchone()[0]
             )
             held_now = int(
                 conn.execute("SELECT COUNT(*) FROM deliveries WHERE state = 'held'").fetchone()[0]
@@ -668,6 +789,7 @@ class ProactiveStore:
             }
             return {
                 "active_declines": active_declines,
+                "open_proposals": open_proposals,
                 "held_deliveries": held_now,
                 "expired_deliveries": expired_total,
                 "sent_today_by_target": sent_by_target,

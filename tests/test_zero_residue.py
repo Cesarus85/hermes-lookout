@@ -31,6 +31,7 @@ class FakePluginContext:
         self.prompt_sections: dict = {}
         self.commands: dict = {}
         self.cli_commands: dict = {}
+        self.idle_tasks: dict = {}
         self.unload_callbacks: list = []
         self.cron_exec = None
         self.surface = "telegram"
@@ -65,6 +66,9 @@ class FakePluginContext:
     def register_cli_command(self, name, help="", setup_fn=None, handler_fn=None, description=""):
         self.cli_commands[name] = (setup_fn, handler_fn)
 
+    def register_idle_task(self, name, fn, *, interval_hours, min_idle_hours=2.0, first_run="defer"):
+        self.idle_tasks[name] = (fn, interval_hours, min_idle_hours, first_run)
+
     def on_unload(self, callback):
         self.unload_callbacks.append(callback)
 
@@ -75,6 +79,7 @@ class FakePluginContext:
         self.prompt_sections.clear()
         self.commands.clear()
         self.cli_commands.clear()
+        self.idle_tasks.clear()
         self.unload_callbacks.clear()
 
 
@@ -163,6 +168,10 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 # Confirm plugin data exists ONLY under plugin-data/hermes-proactive
                 plugin_dir = home / "plugin-data" / "hermes-proactive"
                 self.assertTrue((plugin_dir / "ledger.db").is_file())
+
+                # Verify idle task was registered cleanly in memory and on-demand scan touches no foreign files
+                self.assertIn("radar", ctx.idle_tasks)
+                self.assertIn("Read-Only Radar-Scan", slash("scan"))
 
                 # Verify status & doctor & audit commands work
                 self.assertIn("hermes-proactive", slash("status"))

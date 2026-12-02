@@ -9,22 +9,24 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
 * Der gesamte persistente Zustand liegt isoliert in `<HERMES_HOME>/plugin-data/hermes-proactive/ledger.db` (`0700`/`0600`) und wird durch `hermes proactive teardown --purge` restlos entfernt.
 * Startet nach Installation standardmäßig im **`shadow`-Modus** (rein beobachtend, null Eingriffe).
 
-## Module in v0.1
+## Module in v0.2
 
 1. **Gesprächs-Proaktivität (`conversation_guard`)**
    * Injiziert im aktiven Modus (`suggest`/`full`) auf interaktiven Surfaces (nie auf `api_server` oder Cron) die evaluierte Proaktivitäts-Guidance aus `#158538`.
-   * Prüft `cronjob_manage` (`create`/`update`) gegen `cron/jobs.json` (*read-only*) auf Duplikate sowie gegen gemerkte Ablehnungen (`declines`).
-   * Erzwingt eine saubere Vorschau-Bestätigung (`approve`), solange Upstream-PR `#158289` noch nicht im Core ist (schaltet bei Vorhandensein automatisch zurück).
-   * **Phantom-Schedule-Guard** für lokale Modelle (z. B. `qwen3.8-flash-next`): Erkennt, wenn das Modell im Text behauptet, eine Erinnerung/Aufgabe geplant zu haben, obwohl kein erfolgreicher `cronjob_manage`-Aufruf stattfand – ohne Streaming im Chat zu blockieren (`hold_stream=False`).
-2. **Anti-Noise Delivery Gate (`delivery_gate`)** *(für agent-backed Cron-Läufe)*
+   * Prüft `cronjob_manage` (`create`/`update`) gegen `cron/jobs.json` (*read-only*) auf Duplikate (Name, Prompt, Skript) sowie gegen gemerkte Ablehnungen (`declines`, inkl. längenunabhängiger Token-Überlappung).
+   * Erzwingt eine saubere Vorschau-Bestätigung (`approve`, inkl. Mode/Skript/Repeat/Delivery), solange Upstream-PR `#158289` noch nicht im Core ist (schaltet bei Vorhandensein automatisch zurück).
+   * **Phantom- & Dangling-Schedule-Guard** für lokale Modelle (z. B. `qwen3.8-flash-next`): Erkennt sowohl falsche Vergangenheits-Zusagen als auch abgebrochene Ankündigungen (`Jetzt der Cron-Job …:`), ohne legitime Reminder-Tools wie `family-brain` oder Streaming (`hold_stream=False`) zu stören.
+2. **Read-Only Background Scanner (`background_radar`)** *(Opt-in, Default AUS)*
+   * Läuft über Hermes' eigenen Idle-Task-Scheduler (`ctx.register_idle_task`) – kein Eintrag in `cron/jobs.json`, verschwindet sofort beim Abschalten.
+   * Streng **read-only**: `cron_health` (fehlgeschlagene Jobs, ungated Agent-Watcher, `deliver: all`), `recent_sessions` (SQLite `?mode=ro` auf `state.db`, sucht offene Zusagen ohne passenden Job), optional `mcp_sources` (nur explizit freigegebene Read-Only-Tools; mutierende Verben im Code blockiert).
+   * Schreibt ausschließlich nachvollziehbare Vorschläge mit expliziter **„Warum?“**-Begründung in `/proact inbox` (Annehmen, Ausblenden oder dauerhaft Ablehnen mit Übernahme in `declines`).
+3. **Anti-Noise Delivery Gate (`delivery_gate`)** *(für agent-backed Cron-Läufe)*
    * **Repeat-Guard:** Nach *N* identischen normalisierten Ausgaben (Default 3, Zahlen/Zeiten ignoriert) einmaliger Pause-Hinweis, danach `[SILENT]`.
    * **Per-Target Tagesbudget + Quiet Hours + Held-Digest:** Atomares SQLite-Ledger (`BEGIN IMMEDIATE`) pro Ziel; Überlauf und Nacht-Meldungen werden geparkt und an die nächste reguläre Nachricht angehängt.
    * **Fail-Open-Bypass:** `[CRON_FAILURE]`, beobachtete Tool-Fehler und explizite One-Shot-Jobs werden niemals unterdrückt.
-3. **Steuerung & Rollback (`commands`)**
-   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | declines | repeats | budget | audit | doctor`
-   * Im Terminal: `hermes proactive status | mode | doctor | audit | teardown --purge`
-
-*(v0.2 Roadmap: opt-in Read-Only Background Scanner via `ctx.register_idle_task` für die Grok-Bot- / Step-7-Initiative-Schicht.)*
+4. **Steuerung & Rollback (`commands`)**
+   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox | scan | radar <on|off> | declines | repeats | budget | audit | doctor`
+   * Im Terminal: `hermes proactive status | mode | inbox | scan | radar <on|off> | doctor | audit | teardown --purge`
 
 ## Installation & Rollout
 

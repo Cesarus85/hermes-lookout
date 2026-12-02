@@ -107,15 +107,21 @@ class DeliveryGateConfig:
     bypass_oneshots: bool = True
 
 
+DEFAULT_RADAR_SOURCES: Tuple[str, ...] = ("cron_health", "recent_sessions")
+
+
 @dataclass(frozen=True)
 class BackgroundRadarConfig:
-    """Reserved for v0.2 (read-only idle-task scanner); inactive in v0.1."""
+    """Opt-in read-only background scanner running via ``ctx.register_idle_task``."""
 
     enabled: bool = False
     interval_hours: float = 12.0
     min_idle_hours: float = 1.0
-    sources: Tuple[str, ...] = ()
+    lookback_hours: int = 48
+    max_proposals_per_scan: int = 5
+    sources: Tuple[str, ...] = DEFAULT_RADAR_SOURCES
     mcp_allowlist: Tuple[str, ...] = ()
+    notify_via_gateway: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,14 +220,21 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
     )
 
     br = _as_mapping(data.get("background_radar"))
-    sources = tuple(str(s).strip() for s in (br.get("sources") or ()) if str(s).strip())
+    raw_sources = br.get("sources")
+    if isinstance(raw_sources, (list, tuple)):
+        sources = tuple(str(s).strip().lower() for s in raw_sources if str(s).strip())
+    else:
+        sources = DEFAULT_RADAR_SOURCES
     allowlist = tuple(str(s).strip() for s in (br.get("mcp_allowlist") or ()) if str(s).strip())
     radar = BackgroundRadarConfig(
         enabled=_as_bool(br.get("enabled"), False),
         interval_hours=_as_float(br.get("interval_hours"), 12.0, minimum=1.0, maximum=168.0),
         min_idle_hours=_as_float(br.get("min_idle_hours"), 1.0, minimum=0.25, maximum=48.0),
+        lookback_hours=_as_int(br.get("lookback_hours"), 48, minimum=1, maximum=336),
+        max_proposals_per_scan=_as_int(br.get("max_proposals_per_scan"), 5, minimum=1, maximum=25),
         sources=sources,
         mcp_allowlist=allowlist,
+        notify_via_gateway=_as_bool(br.get("notify_via_gateway"), False),
     )
 
     shadow_log_limit = _as_int(data.get("shadow_log_limit"), 500, minimum=50, maximum=10_000)

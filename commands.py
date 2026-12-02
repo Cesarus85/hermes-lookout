@@ -8,13 +8,15 @@ import argparse
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .background_radar import BackgroundRadar
 from .config import VALID_MODES, ProactiveConfig
 from .conversation_guard import detect_native_schedule_cards
+from .normalize import fingerprint_text, normalize_text
 from .store import ProactiveStore, format_timestamp, local_day_start_timestamp
 
 
 class ProactiveController:
-    """Handles ``/proactive`` slash commands and ``hermes proactive`` CLI subcommands."""
+    """Handles ``/proact`` slash commands and ``hermes proactive`` CLI subcommands."""
 
     def __init__(
         self,
@@ -24,6 +26,8 @@ class ProactiveController:
         set_mode: Callable[[str], None],
         profile_name_provider: Callable[[], str],
         on_clear_runtime: Callable[[], None],
+        radar: Optional[BackgroundRadar] = None,
+        set_radar_enabled: Optional[Callable[[bool], None]] = None,
         native_cards_detector: Callable[[], bool] = detect_native_schedule_cards,
     ) -> None:
         self._store = store
@@ -31,6 +35,8 @@ class ProactiveController:
         self._set_mode = set_mode
         self._profile_name_provider = profile_name_provider
         self._on_clear_runtime = on_clear_runtime
+        self._radar = radar
+        self._set_radar_enabled = set_radar_enabled
         self._native_cards_detector = native_cards_detector
 
     # ── Slash command (/proactive) ────────────────────────────────────────
@@ -58,6 +64,15 @@ class ProactiveController:
 
         if sub == "budget":
             return self._handle_budget(tokens[1:])
+
+        if sub == "inbox":
+            return self._handle_inbox(tokens[1:])
+
+        if sub == "scan":
+            return self.run_scan_command()
+
+        if sub == "radar":
+            return self._handle_radar_toggle(tokens[1:])
 
         if sub in {"shadow-log", "audit"}:
             limit = 15
@@ -141,12 +156,91 @@ class ProactiveController:
             lines.append("- Gesendet heute: `0`")
         return "\n".join(lines)
 
+    def _handle_radar_toggle(self, args: list[str]) -> str:
+        if not args or args[0].lower() not in {"on", "off"}:
+            cfg = self._get_config().background_radar
+            return (
+                f"Background-Radar: `{'an' if cfg.enabled else 'aus'}` "
+                f"(Quellen: `{', '.join(cfg.sources) or '-'}`, Intervall: `{cfg.interval_hours}h`). "
+                "Nutzung: `/proact radar on|off` oder `/proact scan`."
+            )
+        if self._set_radar_enabled is None:
+            return "Radar-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
+        enabled = args[0].lower() == "on"
+        self._set_radar_enabled(enabled)
+        return (
+            f"Background-Radar (read-only Idle-Scanner) für Profil `{self._profile_name_provider()}` "
+            f"ist jetzt **`{'an' if enabled else 'aus'}`**."
+        )
+
+    def _handle_inbox(self, args: list[str]) -> str:
+        if not args or args[0].lower() == "list":
+            return self.format_inbox()
+        action = args[0].lower()
+        if action in {"accept", "dismiss", "decline"} and len(args) >= 2 and args[1].isdigit():
+            pid = int(args[1])
+            state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
+            updated = self._store.set_proposal_state(pid, state_map[action])
+            if updated is None:
+                return f"Vorschlag `#{pid}` nicht gefunden."
+            if action == "decline":
+                cfg = self._get_config()
+                self._store.record_decline(
+                    fingerprint=updated["fingerprint"],
+                    target_key="*",
+                    schedule_norm="",
+                    prompt_norm=normalize_text(f"{updated['title']} {updated['reason']}", strip_numbers=True),
+                    summary=updated["title"],
+                    expire_days=cfg.conversation_guard.decline_expire_days,
+                    reason="inbox_declined",
+                )
+                return f"Vorschlag `#{pid}` dauerhaft abgelehnt und in `/proact declines` gemerkt."
+            if action == "dismiss":
+                return f"Vorschlag `#{pid}` ausgeblendet."
+            return (
+                f"Vorschlag `#{pid}` als angenommen markiert: **{updated['title']}**\n"
+                f"Empfohlener nächster Schritt: {updated['suggested_action']}"
+            )
+        return "Nutzung: `/proact inbox [list | accept <id> | dismiss <id> | decline <id>]`"
+
+    def format_inbox(self) -> str:
+        items = self._store.list_proposals(state="open", limit=20)
+        if not items:
+            return "Keine offenen Vorschläge in der Inbox. Starte bei Bedarf einen Read-Only-Scan mit `/proact scan`."
+        lines = [f"**Proactive Inbox ({len(items)} offen):**"]
+        for it in items:
+            ts = format_timestamp(int(it["created_at"]))
+            lines.append(
+                f"- `#{it['id']}` [{it['source']}, {ts}] **{it['title']}**\n"
+                f"  - *Warum:* {it['reason']}\n"
+                f"  - *Vorschlag:* {it['suggested_action']}"
+            )
+        lines.append("Aktionen: `/proact inbox accept <id>` | `dismiss <id>` | `decline <id>`")
+        return "\n".join(lines)
+
+    def run_scan_command(self) -> str:
+        if self._radar is None:
+            return "Background-Radar ist nicht initialisiert."
+        report = self._radar.run_scan(force=True)
+        lines = [
+            f"**Read-Only Radar-Scan abgeschlossen** (Quellen: `{', '.join(report.scanned_sources) or 'keine'}`)",
+            f"- Neue Vorschläge: `{len(report.created_ids)}` | Übersprungen (Duplikat): `{report.skipped_duplicates}` "
+            f"| Übersprungen (Declined): `{report.skipped_declined}`",
+        ]
+        if report.errors:
+            lines.append("- Hinweise: " + "; ".join(report.errors))
+        if report.created_ids:
+            lines.append("")
+            lines.append(self.format_inbox())
+        return "\n".join(lines)
+
     # ── Status / Audit / Doctor / Teardown ────────────────────────────────
 
     def format_status(self) -> str:
         cfg = self._get_config()
         stats = self._store.summary_stats(local_day_start_timestamp())
         qh = cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else "aus"
+        radar_sources = ", ".join(cfg.background_radar.sources) or "-"
         return "\n".join([
             f"**hermes-proactive** (Profil `{self._profile_name_provider()}`)",
             f"- Modus: `{cfg.mode}`",
@@ -155,9 +249,10 @@ class ProactiveController:
             f"PhantomGuard={cfg.conversation_guard.phantom_claim_guard})",
             f"- Delivery-Gate (Agent-Cron): `{'an' if cfg.delivery_gate.enabled else 'aus'}` "
             f"(Cap={cfg.delivery_gate.daily_cap_per_target}/Tag, Quiet={qh}, Repeat={cfg.delivery_gate.repeat_threshold}×)",
-            f"- Background-Radar (v0.2): `{'reserviert/aus' if not cfg.background_radar.enabled else 'reserviert (v0.2)'}`",
-            f"- Gemerkte Ablehnungen: `{stats['active_declines']}` | Zurückgestellt: `{stats['held_deliveries']}` "
-            f"| Repeat-Streaks (≥2): `{stats['active_repeat_streaks']}`",
+            f"- Background-Radar (read-only): `{'an' if cfg.background_radar.enabled else 'aus'}` "
+            f"(Quellen={radar_sources}, Intervall={cfg.background_radar.interval_hours}h)",
+            f"- Inbox offen: `{stats['open_proposals']}` | Gemerkte Ablehnungen: `{stats['active_declines']}` "
+            f"| Zurückgestellt: `{stats['held_deliveries']}` | Repeat-Streaks (≥2): `{stats['active_repeat_streaks']}`",
             f"- Auditierte Nutzer-Jobs: `{stats['tracked_created_jobs']}`",
         ])
 
@@ -234,6 +329,9 @@ class ProactiveController:
             "**`/proact` Befehle:**",
             "- `/proact status` — aktueller Status & Zähler",
             "- `/proact mode <off|shadow|suggest|full>` — Modus umschalten",
+            "- `/proact inbox [list|accept <id>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
+            "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
+            "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
             "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
             "- `/proact repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
             "- `/proact budget [reset]` — Tagesbudget & zurückgestellte Updates",
@@ -247,6 +345,10 @@ class ProactiveController:
         sub = parser.add_subparsers(dest="proactive_cmd")
         sub.add_parser("status", help="Show current hermes-proactive status")
         sub.add_parser("doctor", help="Check active seams, isolation, and configuration")
+        sub.add_parser("inbox", help="List open read-only background radar proposals")
+        sub.add_parser("scan", help="Run a read-only background radar scan immediately")
+        p_radar = sub.add_parser("radar", help="Toggle periodic read-only idle scanner (on | off)")
+        p_radar.add_argument("state", choices=["on", "off"])
         p_audit = sub.add_parser("audit", help="Show recent shadow/audit log entries")
         p_audit.add_argument("--limit", type=int, default=20, help="Number of entries to show")
         p_mode = sub.add_parser("mode", help="Switch operating mode (off | shadow | suggest | full)")
@@ -265,6 +367,15 @@ class ProactiveController:
             return 0
         if cmd == "doctor":
             print(self.format_doctor())
+            return 0
+        if cmd == "inbox":
+            print(self.format_inbox())
+            return 0
+        if cmd == "scan":
+            print(self.run_scan_command())
+            return 0
+        if cmd == "radar":
+            print(self._handle_radar_toggle([str(args.state)]))
             return 0
         if cmd == "audit":
             print(self.format_audit(limit=int(getattr(args, "limit", 20))))

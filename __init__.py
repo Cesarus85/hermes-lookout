@@ -11,13 +11,14 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from .background_radar import BackgroundRadar
 from .commands import ProactiveController
 from .config import ProactiveConfig, read_config_from_ctx
 from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 
 def register(ctx: Any) -> None:
@@ -29,6 +30,9 @@ def register(ctx: Any) -> None:
 
     def _set_mode(new_mode: str) -> None:
         ctx.set_config("mode", new_mode)
+
+    def _set_radar_enabled(enabled: bool) -> None:
+        ctx.set_config("background_radar.enabled", bool(enabled))
 
     def _in_cron() -> bool:
         try:
@@ -54,6 +58,15 @@ def register(ctx: Any) -> None:
         except Exception:
             return "default"
 
+    def _call_mcp_safe(server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return ctx.call_mcp(server, tool, arguments)
+
+    def _notify_safe(text: str) -> bool:
+        try:
+            return bool(ctx.inject_message(text))
+        except Exception:
+            return False
+
     guard = ConversationGuard(
         store=store,
         get_config=_get_config,
@@ -70,12 +83,21 @@ def register(ctx: Any) -> None:
         tool_error_provider=lambda session_id: guard.has_observed_tool_error(session_id=session_id),
     )
 
+    radar = BackgroundRadar(
+        store=store,
+        get_config=_get_config,
+        call_mcp_provider=_call_mcp_safe if hasattr(ctx, "call_mcp") else None,
+        notify_provider=_notify_safe if hasattr(ctx, "inject_message") else None,
+    )
+
     controller = ProactiveController(
         store=store,
         get_config=_get_config,
         set_mode=_set_mode,
         profile_name_provider=_profile_name,
         on_clear_runtime=guard.clear_runtime_state,
+        radar=radar,
+        set_radar_enabled=_set_radar_enabled,
     )
 
     # 1. System-prompt section (in-memory only; empty string in off/shadow/passive surfaces)
@@ -123,17 +145,28 @@ def register(ctx: Any) -> None:
     ctx.register_command(
         "proact",
         controller.handle_slash,
-        description="Control hermes-proactive (status, mode, declines, repeats, budget, audit, doctor)",
-        args_hint="[status|mode|declines|repeats|budget|audit|doctor]",
+        description="Control hermes-proactive (status, mode, inbox, scan, radar, declines, repeats, budget, audit, doctor)",
+        args_hint="[status|mode|inbox|scan|radar|declines|repeats|budget|audit|doctor]",
     )
     ctx.register_cli_command(
         "proactive",
-        help="Manage hermes-proactive (status, mode, doctor, audit, teardown)",
+        help="Manage hermes-proactive (status, mode, inbox, scan, radar, doctor, audit, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )
 
-    # 4. Clean teardown hook on plugin unload/disable
+    # 4. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
+    if hasattr(ctx, "register_idle_task"):
+        init_cfg = _get_config().background_radar
+        ctx.register_idle_task(
+            "radar",
+            radar.run_idle_tick,
+            interval_hours=max(1.0, float(init_cfg.interval_hours)),
+            min_idle_hours=max(0.25, float(init_cfg.min_idle_hours)),
+            first_run="defer",
+        )
+
+    # 5. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
         guard.clear_runtime_state()
         store.close()

@@ -172,6 +172,44 @@ def canonicalize_schedule(schedule: Any) -> str:
     return text
 
 
+_STOPWORDS = frozenset({
+    # German
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer",
+    "und", "oder", "aber", "nicht", "kein", "keine", "mit", "von", "für", "auf", "aus",
+    "bei", "nach", "vor", "über", "unter", "durch", "zum", "zur", "vom", "beim", "ins",
+    "ist", "sind", "war", "wird", "werden", "hat", "haben", "kann", "soll", "muss", "bitte",
+    "ich", "mir", "mich", "dir", "dich", "wir", "uns", "sie", "ihr", "als", "auch", "noch",
+    "nur", "sehr", "mehr", "immer", "jeden", "jede", "jedes", "heute", "morgen", "jetzt",
+    "dann", "wenn", "dass", "hier", "dort", "mal", "schon", "wieder", "neu", "neue", "neuen",
+    # English
+    "the", "and", "for", "with", "from", "that", "this", "have", "has", "was", "were",
+    "are", "not", "but", "you", "your", "our", "their", "will", "can", "should", "must",
+    "every", "each", "check", "job", "cron", "only", "when", "about", "into", "new",
+    "script", "agent", "prompt", "reminder", "remind", "still", "silent", "none",
+})
+
+
+def meaningful_tokens(text: str) -> set[str]:
+    """Extract normalized non-stopword tokens of length >= 3."""
+    norm = normalize_text(text, strip_numbers=True)
+    return {tok for tok in norm.split() if len(tok) >= 3 and tok not in _STOPWORDS}
+
+
+def token_overlap_score(a: str, b: str) -> float:
+    """Overlap coefficient ``|A ∩ B| / min(|A|, |B|)`` over meaningful tokens.
+
+    Robust when one description is short (e.g. a title + script name) and the other
+    is a long multi-sentence job prompt. Requires at least 3 meaningful tokens on both
+    sides to prevent spurious short matches.
+    """
+    ta = meaningful_tokens(a)
+    tb = meaningful_tokens(b)
+    denom = min(len(ta), len(tb))
+    if denom < 3:
+        return 0.0
+    return len(ta & tb) / denom
+
+
 def text_similarity(a: str, b: str) -> float:
     """Compute a bounded token/sequence similarity score in ``[0.0, 1.0]``."""
     na = normalize_text(a, strip_numbers=True)

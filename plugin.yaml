@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-proactive
-version: "0.1.2"
+version: "0.2.0"
 label: "Hermes Proactive"
 description: >-
   All-in-one, cleanly toggleable proactivity layer for Hermes Agent based on
@@ -39,4 +39,4 @@ config_schema:
     description: "Anti-noise gate for agent-backed cron runs (daily budget, quiet hours, repeat suppression)."
   background_radar:
     type: object
-    description: "Reserved opt-in configuration for v0.2 read-only background scanner (disabled in v0.1)."
+    description: "Opt-in, strictly read-only background scanner via ctx.register_idle_task (cron_health, recent_sessions, optional read-only MCP allowlist)."
