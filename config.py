@@ -72,6 +72,16 @@ def _parse_hhmm(value: str) -> Optional[int]:
     return h * 60 + m
 
 
+DEFAULT_TRUSTED_REMINDER_TOOL_PREFIXES: Tuple[str, ...] = (
+    "family_brain",
+    "family-brain",
+    "calendar",
+    "reminder",
+    "todo",
+    "task",
+)
+
+
 @dataclass(frozen=True)
 class ConversationGuardConfig:
     enabled: bool = True
@@ -82,6 +92,7 @@ class ConversationGuardConfig:
     phantom_claim_guard: bool = True
     decline_expire_days: int = 30
     similarity_threshold: float = 0.78
+    trusted_reminder_tool_prefixes: Tuple[str, ...] = DEFAULT_TRUSTED_REMINDER_TOOL_PREFIXES
 
 
 @dataclass(frozen=True)
@@ -171,6 +182,11 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
     mode = raw_mode if raw_mode in VALID_MODES else "shadow"
 
     cg = _as_mapping(data.get("conversation_guard"))
+    raw_prefixes = cg.get("trusted_reminder_tool_prefixes")
+    if isinstance(raw_prefixes, (list, tuple)):
+        trusted_prefixes = tuple(str(p).strip().lower() for p in raw_prefixes if str(p).strip())
+    else:
+        trusted_prefixes = DEFAULT_TRUSTED_REMINDER_TOOL_PREFIXES
     conv = ConversationGuardConfig(
         enabled=_as_bool(cg.get("enabled"), True),
         inject_guidance=_as_bool(cg.get("inject_guidance"), True),
@@ -180,6 +196,7 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         phantom_claim_guard=_as_bool(cg.get("phantom_claim_guard"), True),
         decline_expire_days=_as_int(cg.get("decline_expire_days"), 30, minimum=1, maximum=365),
         similarity_threshold=_as_float(cg.get("similarity_threshold"), 0.78, minimum=0.5, maximum=0.99),
+        trusted_reminder_tool_prefixes=trusted_prefixes,
     )
 
     dg = _as_mapping(data.get("delivery_gate"))

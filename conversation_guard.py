@@ -19,8 +19,10 @@ from typing import Any, Callable, Mapping, Optional
 from .config import PASSIVE_SURFACES, ProactiveConfig
 from .normalize import (
     canonicalize_schedule,
+    detect_dangling_schedule_announcement,
     detect_phantom_schedule_claim,
     fingerprint_text,
+    format_preview_snippet,
     normalize_text,
     read_cron_jobs_snapshot,
     text_similarity,
@@ -61,9 +63,15 @@ class PendingProposal:
     session_id: str = ""
 
 
+_READ_ONLY_TOOL_SUFFIXES = (
+    "_list", "_get", "_read", "_search", "_find", "_query", "_status", "_view", "_show", "_info",
+)
+
+
 @dataclass
 class TurnTracker:
     cron_mutated: bool = False
+    external_reminder_mutated: bool = False
     has_tool_error: bool = False
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -170,20 +178,26 @@ class ConversationGuard:
 
         name = str(payload.get("name") or "").strip()
         prompt = str(payload.get("prompt") or "").strip()
+        script = str(payload.get("script") or "").strip()
+        monitor_script = str(payload.get("monitor_script") or "").strip()
+        monitor_url = str(payload.get("monitor_url") or "").strip()
+        no_agent = bool(payload.get("no_agent"))
+        repeat_raw = payload.get("repeat")
         schedule_raw = payload.get("schedule") or ""
         schedule_norm = canonicalize_schedule(schedule_raw)
         deliver = str(payload.get("deliver") or "origin").strip().lower()
         target_key = f"{platform}:{deliver}" if platform else deliver
-        material_text = f"{name}\n{prompt}".strip() or str(schedule_raw)
+        material_text = f"{name}\n{prompt}\n{script}".strip() or str(schedule_raw)
         prompt_norm = normalize_text(material_text, strip_numbers=True)
         fp = fingerprint_text(f"{schedule_norm}|{material_text}", strip_numbers=True)
-        summary = (name or prompt[:80] or schedule_norm or "scheduled job").strip()
+        summary = (name or prompt[:80] or script or schedule_norm or "scheduled job").strip()
 
         # 1. Duplicate check against read-only cron/jobs.json
         if cfg.conversation_guard.duplicate_veto and action == "create":
             duplicate = self._find_duplicate_job(
                 name=name,
                 prompt=prompt,
+                script=script,
                 schedule_norm=schedule_norm,
                 threshold=cfg.conversation_guard.similarity_threshold,
             )
@@ -270,14 +284,25 @@ class ConversationGuard:
                 self._prune_caches()
 
             verb = "Schedule this job?" if action == "create" else "Change this job?"
-            preview_prompt = (prompt[:160] + "…") if len(prompt) > 160 else (prompt or "(script/unchanged)")
+            mode_line = _format_job_mode(
+                no_agent=no_agent,
+                script=script,
+                monitor_script=monitor_script,
+                monitor_url=monitor_url,
+            )
+            sched_line = _format_schedule_line(schedule_raw, repeat_raw)
+            deliver_line = f"{deliver} (all connected channels!)" if deliver == "all" else deliver
+            preview_prompt = format_preview_snippet(prompt, max_len=160)
+            if not preview_prompt:
+                preview_prompt = f"runs script `{Path(script).name}`" if script else "(unchanged)"
             return {
                 "action": "approve",
                 "message": (
                     f"{verb}\n"
                     f"- Name: {summary}\n"
-                    f"- Schedule: {schedule_raw or '(unchanged)'}\n"
-                    f"- Delivery: {deliver}\n"
+                    f"- Mode: {mode_line}\n"
+                    f"- Schedule: {sched_line}\n"
+                    f"- Delivery: {deliver_line}\n"
                     f"- Task: {preview_prompt}"
                 ),
             }
@@ -371,7 +396,19 @@ class ConversationGuard:
                 if errored:
                     tracker.has_tool_error = True
 
-        if tool_name != "cronjob_manage" or errored:
+        if errored:
+            return
+
+        # Recognize legitimate external reminder/task tools (e.g. family-brain) so the
+        # phantom-schedule guard does not false-positive when a real reminder was saved there.
+        cfg = self._get_config()
+        if tool_name != "cronjob_manage":
+            if _is_trusted_reminder_mutation(tool_name, args, cfg.conversation_guard.trusted_reminder_tool_prefixes):
+                with self._lock:
+                    for key in ([k for k in (session_id, task_id) if k] or ["__default__"]):
+                        tracker = self._turns.setdefault(key, TurnTracker())
+                        tracker.external_reminder_mutated = True
+                        tracker.updated_at = time.monotonic()
             return
 
         payload = args if isinstance(args, Mapping) else {}
@@ -391,7 +428,6 @@ class ConversationGuard:
 
         # Audit user-confirmed created jobs inside plugin-data only (never touches cron/jobs.json)
         if action == "create":
-            cfg = self._get_config()
             if not cfg.is_off:
                 job_id = str((parsed or {}).get("job_id") or "")
                 job_name = str((parsed or {}).get("name") or payload.get("name") or job_id)
@@ -427,7 +463,7 @@ class ConversationGuard:
         with self._lock:
             for key in filter(None, (session_id, "__default__")):
                 tracker = self._turns.get(key)
-                if tracker is not None and tracker.cron_mutated:
+                if tracker is not None and (tracker.cron_mutated or tracker.external_reminder_mutated):
                     mutated = True
                     break
             # Clear turn tracker after inspecting the finished turn
@@ -439,33 +475,51 @@ class ConversationGuard:
             return None
 
         claimed_sentence = detect_phantom_schedule_claim(response_text)
-        if claimed_sentence is None:
+        dangling_sentence = None if claimed_sentence is not None else detect_dangling_schedule_announcement(response_text)
+        matched = claimed_sentence or dangling_sentence
+        if matched is None:
             return None
 
+        is_dangling = claimed_sentence is None
         if cfg.is_shadow:
             self._store.log_shadow_event(
-                kind="phantom_claim_shadow",
+                kind="dangling_schedule_shadow" if is_dangling else "phantom_claim_shadow",
                 session_id=session_id,
                 target_key=platform,
-                summary=f"Detected unbacked schedule claim: {claimed_sentence}",
+                summary=(
+                    f"Detected dangling schedule announcement: {matched}"
+                    if is_dangling
+                    else f"Detected unbacked schedule claim: {matched}"
+                ),
                 limit=cfg.shadow_log_limit,
             )
             return None
 
-        # Match language of the claim cleanly
+        # Match language of the matched sentence cleanly
         looks_german = any(
-            tok in claimed_sentence.lower()
-            for tok in ("ich ", "erinnerung", "angelegt", "eingerichtet", "geplant", "wurde")
+            tok in matched.lower()
+            for tok in ("ich ", "erinnerung", "angelegt", "eingerichtet", "geplant", "wurde", "jetzt", "nun", "cron-job")
         )
-        notice = (
-            "\n\n> **Hinweis (hermes-proactive):** In diesem Turn wurde tatsächlich **kein** "
-            "geplanter Job in Hermes angelegt (`cronjob_manage` wurde nicht erfolgreich ausgeführt). "
-            "Bitte prüfe `/cron list` oder bestätige kurz, falls ich die Aufgabe wirklich anlegen soll."
-            if looks_german
-            else "\n\n> **Note (hermes-proactive):** No scheduled job was actually saved in Hermes "
-                 "during this turn (`cronjob_manage` was not executed). Check `/cron list` or ask "
-                 "again if you want me to create it."
-        )
+        if is_dangling:
+            notice = (
+                "\n\n> **Hinweis (hermes-proactive):** Der angekündigte Job wurde in diesem Turn "
+                "noch **nicht** angelegt (das Modell hat vor `cronjob_manage` abgebrochen). "
+                "Schreib kurz „weiter“ oder probier den Schritt erneut."
+                if looks_german
+                else "\n\n> **Note (hermes-proactive):** The announced job was **not** created in "
+                     "this turn (the model stopped before calling `cronjob_manage`). Reply "
+                     "\"continue\" or retry the step."
+            )
+        else:
+            notice = (
+                "\n\n> **Hinweis (hermes-proactive):** In diesem Turn wurde tatsächlich **kein** "
+                "geplanter Job in Hermes angelegt (`cronjob_manage` wurde nicht erfolgreich ausgeführt). "
+                "Bitte prüfe `/cron list` oder bestätige kurz, falls ich die Aufgabe wirklich anlegen soll."
+                if looks_german
+                else "\n\n> **Note (hermes-proactive):** No scheduled job was actually saved in Hermes "
+                     "during this turn (`cronjob_manage` was not executed). Check `/cron list` or ask "
+                     "again if you want me to create it."
+            )
         return response_text + notice
 
     # ── Helpers ───────────────────────────────────────────────────────────
@@ -485,18 +539,23 @@ class ConversationGuard:
         *,
         name: str,
         prompt: str,
+        script: str = "",
         schedule_norm: str,
         threshold: float,
     ) -> Optional[dict[str, Any]]:
         jobs = read_cron_jobs_snapshot(self._hermes_home_provider())
         candidate_text = f"{name}\n{prompt}".strip()
+        candidate_script = Path(script).name.lower() if script else ""
         for job in jobs:
             existing_name = str(job.get("name") or "")
             existing_prompt = str(job.get("prompt") or "")
+            existing_script = Path(str(job.get("script") or "")).name.lower() if job.get("script") else ""
             existing_sched = canonicalize_schedule(job.get("schedule"))
             existing_text = f"{existing_name}\n{existing_prompt}".strip()
 
             if name and existing_name and normalize_text(name) == normalize_text(existing_name):
+                return job
+            if candidate_script and existing_script and candidate_script == existing_script:
                 return job
             if prompt and existing_prompt:
                 sim = text_similarity(prompt, existing_prompt)
@@ -541,6 +600,58 @@ def _safe_json_dict(raw: str) -> Optional[dict[str, Any]]:
         return parsed if isinstance(parsed, dict) else None
     except (ValueError, TypeError):
         return None
+
+
+def _format_job_mode(*, no_agent: bool, script: str, monitor_script: str, monitor_url: str) -> str:
+    if no_agent:
+        script_name = Path(script).name if script else "script"
+        return f"script-only (no_agent) — {script_name}"
+    if monitor_script:
+        return f"agent + monitor_script ({Path(monitor_script).name})"
+    if monitor_url:
+        return f"agent + monitor_url ({format_preview_snippet(monitor_url, max_len=60)})"
+    if script:
+        return f"agent + script ({Path(script).name})"
+    return "agent"
+
+
+def _format_schedule_line(schedule_raw: Any, repeat_raw: Any) -> str:
+    base = str(schedule_raw or "(unchanged)").strip()
+    if repeat_raw is None or repeat_raw == "":
+        return base
+    if isinstance(repeat_raw, int):
+        if repeat_raw == 1:
+            return f"{base} (once)"
+        if repeat_raw > 1:
+            return f"{base} ({repeat_raw}×)"
+        return base
+    rep = str(repeat_raw).strip().lower()
+    if rep in {"1", "once"}:
+        return f"{base} (once)"
+    if rep == "forever":
+        return f"{base} (recurring)"
+    if rep.isdigit():
+        return f"{base} ({rep}×)"
+    return f"{base} ({rep})"
+
+
+def _is_trusted_reminder_mutation(
+    tool_name: str,
+    args: Optional[Mapping[str, Any]],
+    prefixes: tuple[str, ...],
+) -> bool:
+    name = (tool_name or "").strip().lower()
+    if not name or not prefixes:
+        return False
+    if not any(name.startswith(p) or f"__{p}" in name for p in prefixes):
+        return False
+    if any(name.endswith(sfx) for sfx in _READ_ONLY_TOOL_SUFFIXES):
+        return False
+    if isinstance(args, Mapping):
+        act = str(args.get("action") or args.get("operation") or "").strip().lower()
+        if act in {"list", "get", "read", "search", "status", "view", "show"}:
+            return False
+    return True
 
 
 def _looks_like_tool_error(raw: str, lowered: str) -> bool:

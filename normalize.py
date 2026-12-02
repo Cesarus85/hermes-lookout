@@ -81,6 +81,34 @@ _PHANTOM_NEGATION_PATTERNS = (
     re.compile(r"\b(?:did\s+not\s+schedule|didn't\s+schedule|haven't\s+scheduled|not\s+scheduled|no\s+job\s+was\s+created|failed\s+to\s+schedule|already\s+exists)\b", re.IGNORECASE),
 )
 
+# Dangling schedule announcements where a model stops before emitting the tool call,
+# e.g. "Jetzt der Cron-Job mit Monitor-Gate:" or "Now creating the cron job:".
+_DANGLING_SCHEDULE_PATTERNS = (
+    # German
+    re.compile(
+        r"\b(?:jetzt|nun|als\s+nächstes)\b[^.!?\n]{0,60}"
+        r"\b(?:cron(?:-?job)?|erinnerung|reminder|watcher|überwachung|monitor-?gate)\b[^.!?\n]{0,50}:\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bich\s+(?:lege|richte|erstelle|plane)\s+(?:jetzt|nun|gleich)\b[^.!?\n]{0,60}"
+        r"\b(?:cron(?:-?job)?|erinnerung|reminder|watcher|job)\b[^.!?\n]{0,40}[:.]\s*$",
+        re.IGNORECASE,
+    ),
+    # English
+    re.compile(
+        r"\b(?:now|next)\b[^.!?\n]{0,40}"
+        r"\b(?:creating|scheduling|setting\s+up|registering|the)\b[^.!?\n]{0,50}"
+        r"\b(?:cron(?:\s*job)?|reminder|watcher|scheduled\s+job|monitor)\b[^.!?\n]{0,40}:\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bi(?:'ll|\s+will|\s+am\s+going\s+to)\s+(?:now\s+)?(?:create|schedule|set\s+up)\b[^.!?\n]{0,50}"
+        r"\b(?:cron(?:\s*job)?|reminder|watcher|scheduled\s+job)\b[^.!?\n]{0,40}:\s*$",
+        re.IGNORECASE,
+    ),
+)
+
 _SILENT_MARKER_RE = re.compile(r"^\s*\[?\s*SILENT\s*\]?\s*$", re.IGNORECASE)
 _FAILURE_MARKER_RE = re.compile(r"\[CRON_FAILURE\]", re.IGNORECASE)
 
@@ -190,6 +218,38 @@ def detect_phantom_schedule_claim(text: str) -> Optional[str]:
             if pat.search(s):
                 return s[:180]
     return None
+
+
+def detect_dangling_schedule_announcement(text: str) -> Optional[str]:
+    """Return the trailing sentence if *text* announces a cron/reminder tool call that never ran.
+
+    Inspects only the final non-empty sentence so mid-reply headings never false-positive.
+    """
+    if not text or len(text.strip()) < 10:
+        return None
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", text.strip()) if s.strip()]
+    if not sentences:
+        return None
+    last = sentences[-1]
+    if last.endswith("?"):
+        return None
+    if any(neg.search(last) for neg in _PHANTOM_NEGATION_PATTERNS):
+        return None
+    for pat in _DANGLING_SCHEDULE_PATTERNS:
+        if pat.search(last):
+            return last[:180]
+    return None
+
+
+def format_preview_snippet(text: str, *, max_len: int = 160) -> str:
+    """Collapse whitespace and cleanly truncate with a single ellipsis (never ``....``)."""
+    clean = _WS_RE.sub(" ", (text or "").strip())
+    if not clean:
+        return ""
+    if len(clean) <= max_len:
+        return clean
+    trimmed = clean[:max_len].rstrip(" .,;:!?…")
+    return f"{trimmed}…"
 
 
 def read_cron_jobs_snapshot(hermes_home: Path) -> list[dict[str, Any]]:

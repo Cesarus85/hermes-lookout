@@ -10,8 +10,10 @@ pkg = load_plugin_package()
 from hermes_proactive_pkg.config import load_proactive_config, parse_quiet_hours
 from hermes_proactive_pkg.normalize import (
     canonicalize_schedule,
+    detect_dangling_schedule_announcement,
     detect_phantom_schedule_claim,
     fingerprint_text,
+    format_preview_snippet,
     is_failure_response,
     is_silent_response,
     text_similarity,
@@ -94,6 +96,28 @@ class TestConfigAndNormalize(unittest.TestCase):
         self.assertIsNone(
             detect_phantom_schedule_claim("I did not schedule a reminder because one already exists.")
         )
+
+    def test_dangling_schedule_announcement_and_preview_snippet(self):
+        self.assertIsNotNone(
+            detect_dangling_schedule_announcement(
+                "Skript läuft deterministisch unter allen Interpertern. Jetzt der Cron-Job mit Monitor-Gate:"
+            )
+        )
+        self.assertIsNotNone(
+            detect_dangling_schedule_announcement("Done testing the script. Now creating the cron job:")
+        )
+        self.assertIsNone(
+            detect_dangling_schedule_announcement("Soll ich jetzt den Cron-Job anlegen?")
+        )
+        self.assertIsNone(
+            detect_dangling_schedule_announcement("Ich habe den Cron-Job bewusst nicht angelegt.")
+        )
+        # No "...." when truncating right after a period
+        raw = "A" * 155 + " still. More trailing text that exceeds the limit."
+        preview = format_preview_snippet(raw, max_len=162)
+        self.assertTrue(preview.endswith("…"))
+        self.assertFalse(preview.endswith(".…"))
+        self.assertNotIn("....", preview)
 
     def test_markers(self):
         self.assertTrue(is_silent_response(" [SILENT] "))

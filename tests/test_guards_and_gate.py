@@ -141,6 +141,100 @@ class TestConversationGuard(unittest.TestCase):
         args = {"action": "create", "name": "Nova Job", "schedule": "every 1h", "prompt": "Check status"}
         self.assertIsNone(self.guard.on_pre_tool_call(tool_name="cronjob_manage", args=args, task_id="t-api"))
 
+    def test_script_only_card_preview_and_script_duplicate(self):
+        # Card explicitly shows script-only mode, script name, repeat, and deliver=all warning
+        verdict = self.guard.on_pre_tool_call(
+            tool_name="cronjob_manage",
+            args={
+                "action": "create",
+                "name": "GitHub Watcher",
+                "schedule": "every 1h",
+                "repeat": "forever",
+                "deliver": "all",
+                "no_agent": True,
+                "script": "scripts/gh_watch.py",
+                "prompt": "",
+            },
+            task_id="t-script",
+            session_id="s-script",
+        )
+        assert verdict is not None
+        self.assertEqual(verdict["action"], "approve")
+        self.assertIn("script-only (no_agent) — gh_watch.py", verdict["message"])
+        self.assertIn("every 1h (recurring)", verdict["message"])
+        self.assertIn("all (all connected channels!)", verdict["message"])
+        self.assertIn("runs script `gh_watch.py`", verdict["message"])
+
+        # Seed existing script-only job and verify duplicate match by script basename
+        existing = json.loads(self.jobs_file.read_text(encoding="utf-8"))
+        existing["jobs"].append({
+            "id": "job-script-1",
+            "name": "Existing GH Script",
+            "enabled": True,
+            "no_agent": True,
+            "script": "gh_watch.py",
+            "prompt": "",
+            "schedule": {"kind": "interval", "minutes": 60},
+        })
+        self.jobs_file.write_text(json.dumps(existing), encoding="utf-8")
+
+        dup_verdict = self.guard.on_pre_tool_call(
+            tool_name="cronjob_manage",
+            args={
+                "action": "create",
+                "name": "Completely Different Name",
+                "schedule": "every 30m",
+                "no_agent": True,
+                "script": "scripts/gh_watch.py",
+                "prompt": "",
+            },
+            task_id="t-dup-script",
+        )
+        assert dup_verdict is not None
+        self.assertEqual(dup_verdict["action"], "block")
+        self.assertIn("job-script-1", dup_verdict["message"])
+
+    def test_dangling_announcement_and_family_brain_exemption(self):
+        # Dangling announcement without cronjob_manage triggers tailored notice
+        dangling = self.guard.check_phantom_schedule(
+            response_text="Skript läuft deterministisch. Jetzt der Cron-Job mit Monitor-Gate:",
+            session_id="s-dangle",
+            platform="desktop",
+        )
+        assert dangling is not None
+        self.assertIn("noch **nicht** angelegt", dangling)
+
+        # Successful family-brain write suppresses phantom warning
+        self.guard.on_post_tool_call(
+            tool_name="family_brain_create_task",
+            args={"title": "Friseur Freitag 15:00"},
+            result=json.dumps({"success": True, "id": "fb-1"}),
+            task_id="t-fb",
+            session_id="s-fb",
+        )
+        self.assertIsNone(
+            self.guard.check_phantom_schedule(
+                response_text="Ich habe eine Erinnerung für Freitag um 14:00 angelegt.",
+                session_id="s-fb",
+                platform="desktop",
+            )
+        )
+
+        # Read-only family_brain_list does NOT suppress phantom warning
+        self.guard.on_post_tool_call(
+            tool_name="family_brain_list",
+            args={},
+            result=json.dumps({"items": []}),
+            task_id="t-fblist",
+            session_id="s-fblist",
+        )
+        warned = self.guard.check_phantom_schedule(
+            response_text="Ich habe eine Erinnerung für Freitag um 14:00 angelegt.",
+            session_id="s-fblist",
+            platform="desktop",
+        )
+        self.assertIsNotNone(warned)
+
     def test_phantom_schedule_guard(self):
         # Without cronjob_manage call -> appends warning
         rewritten = self.guard.check_phantom_schedule(
