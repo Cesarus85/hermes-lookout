@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def register(ctx: Any) -> None:
@@ -36,6 +36,15 @@ def register(ctx: Any) -> None:
 
     def _set_notify_enabled(enabled: bool) -> None:
         ctx.set_config("background_radar.notify_via_gateway", bool(enabled))
+
+    def _set_notify_channel(channel: str) -> None:
+        ctx.set_config("background_radar.notify_channel", str(channel))
+
+    def _set_desktop_nudge(enabled: bool) -> None:
+        ctx.set_config("background_radar.desktop_nudge_on_chat", bool(enabled))
+
+    def _set_car_scan(enabled: bool) -> None:
+        ctx.set_config("background_radar.scan_api_sessions", bool(enabled))
 
     def _gateway_injection_allowed() -> bool:
         try:
@@ -79,6 +88,19 @@ def register(ctx: Any) -> None:
         except Exception:
             return False
 
+    def _inject_session_safe(text: str, session_key: str) -> bool:
+        try:
+            return bool(ctx.inject_message(text, session_key=session_key))
+        except Exception:
+            return False
+
+    def _post_message_safe(text: str) -> bool:
+        try:
+            handle = ctx.post_message(text)
+            return bool(getattr(handle, "ok", False))
+        except Exception:
+            return False
+
     guard = ConversationGuard(
         store=store,
         get_config=_get_config,
@@ -100,17 +122,26 @@ def register(ctx: Any) -> None:
         get_config=_get_config,
         call_mcp_provider=_call_mcp_safe if hasattr(ctx, "call_mcp") else None,
         inject_origin_provider=_inject_origin_safe if hasattr(ctx, "inject_message") else None,
+        inject_session_provider=_inject_session_safe if hasattr(ctx, "inject_message") else None,
+        post_message_provider=_post_message_safe if hasattr(ctx, "post_message") else None,
     )
+
+    def _clear_all_runtime() -> None:
+        guard.clear_runtime_state()
+        radar.clear_runtime_state()
 
     controller = ProactiveController(
         store=store,
         get_config=_get_config,
         set_mode=_set_mode,
         profile_name_provider=_profile_name,
-        on_clear_runtime=guard.clear_runtime_state,
+        on_clear_runtime=_clear_all_runtime,
         radar=radar,
         set_radar_enabled=_set_radar_enabled,
         set_notify_enabled=_set_notify_enabled,
+        set_notify_channel=_set_notify_channel,
+        set_desktop_nudge=_set_desktop_nudge,
+        set_car_scan=_set_car_scan,
         gateway_injection_allowed=_gateway_injection_allowed,
     )
 
@@ -148,7 +179,30 @@ def register(ctx: Any) -> None:
             # Fail open: never break or withhold user replies on unexpected plugin errors.
             return None
 
-    ctx.register_hook("on_session_start", guard.on_session_start)
+    def _on_session_start(*, session_id: str = "", platform: str = "", **kwargs: Any) -> None:
+        guard.on_session_start(session_id=session_id, platform=platform, **kwargs)
+        radar.record_desktop_session(session_id=session_id, platform=platform or _surface())
+
+    def _on_pre_llm_call(
+        *,
+        session_id: str = "",
+        user_message: str = "",
+        platform: str = "",
+        **_kwargs: Any,
+    ) -> Optional[dict[str, str]]:
+        try:
+            if _in_cron() or _delegated_child():
+                return None
+            return radar.on_pre_llm_call_desktop_nudge(
+                session_id=session_id,
+                user_message=user_message,
+                platform=platform or _surface(),
+            )
+        except Exception:
+            return None
+
+    ctx.register_hook("on_session_start", _on_session_start)
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("pre_tool_call", guard.on_pre_tool_call)
     ctx.register_hook("post_tool_call", guard.on_post_tool_call)
     ctx.register_hook("post_approval_response", guard.on_post_approval_response)
@@ -159,12 +213,12 @@ def register(ctx: Any) -> None:
     ctx.register_command(
         "proact",
         controller.handle_slash,
-        description="Control hermes-proactive (status, mode, inbox, scan, radar, declines, repeats, budget, audit, doctor)",
-        args_hint="[status|mode|inbox|scan|radar|declines|repeats|budget|audit|doctor]",
+        description="Control hermes-proactive (status, mode, inbox, scan, radar, notify, car, declines, repeats, budget, audit, doctor)",
+        args_hint="[status|mode|inbox|scan|radar|notify|car|declines|repeats|budget|audit|doctor]",
     )
     ctx.register_cli_command(
         "proactive",
-        help="Manage hermes-proactive (status, mode, inbox, scan, radar, doctor, audit, teardown)",
+        help="Manage hermes-proactive (status, mode, inbox, scan, radar, notify, car, doctor, audit, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )
@@ -182,7 +236,7 @@ def register(ctx: Any) -> None:
 
     # 5. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
-        guard.clear_runtime_state()
+        _clear_all_runtime()
         store.close()
 
     ctx.on_unload(_cleanup)

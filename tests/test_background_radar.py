@@ -358,6 +358,106 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(rep_again.pushed_count, 0)
         self.assertEqual(len(pushed), 1)
 
+    def test_v040_desktop_on_chat_nudge_and_fallback_and_no_carplay_leak(self):
+        # Seed one open proposal
+        pid = self.store.upsert_proposal(
+            fingerprint="fp-desktop-1",
+            source="markdown_tasks",
+            title="Überfällige Aufgabe: TÜV Termin",
+            reason="Fällig am 01.12.2026",
+            suggested_action="Im Chat erledigen oder neu planen.",
+        )
+        assert pid is not None
+
+        posted_cards: list[str] = []
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            post_message_provider=lambda txt: (posted_cards.append(txt) or True),
+            now_provider=lambda: self.now,
+        )
+
+        # 1. Must NEVER fire on api_server (CarPlay)
+        self.assertIsNone(
+            radar.on_pre_llm_call_desktop_nudge(
+                session_id="api-1", user_message="Wie ist das Wetter?", platform="api_server"
+            )
+        )
+        self.assertEqual(len(posted_cards), 0)
+
+        # 2. Must NOT fire while typing /proact commands
+        self.assertIsNone(
+            radar.on_pre_llm_call_desktop_nudge(
+                session_id="local-1", user_message="/proact status", platform="desktop"
+            )
+        )
+        self.assertEqual(len(posted_cards), 0)
+
+        # 3. Fires once on normal Desktop message via post_message, then never repeats
+        res = radar.on_pre_llm_call_desktop_nudge(
+            session_id="local-1", user_message="Guten Morgen Ares", platform="desktop"
+        )
+        self.assertIsNone(res)  # posted directly, no prompt bloat
+        self.assertEqual(len(posted_cards), 1)
+        self.assertIn("TÜV Termin", posted_cards[0])
+
+        # Second turn in Desktop -> already shown, stays silent
+        self.assertIsNone(
+            radar.on_pre_llm_call_desktop_nudge(
+                session_id="local-1", user_message="Noch was", platform="desktop"
+            )
+        )
+        self.assertEqual(len(posted_cards), 1)
+
+        # 4. Fallback to pre_llm_call context injection when post_message fails
+        self.store.upsert_proposal(
+            fingerprint="fp-desktop-2",
+            source="car_sessions",
+            title="Offener Punkt aus Auto/API: Vertrag kündigen",
+            reason="Weil du kürzlich im Auto/API-Chat sagtest…",
+            suggested_action="Erinnerung anlegen?",
+        )
+        radar_fallback = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            post_message_provider=lambda _txt: False,
+            now_provider=lambda: self.now,
+        )
+        ctx_out = radar_fallback.on_pre_llm_call_desktop_nudge(
+            session_id="local-2", user_message="Hallo", platform="desktop"
+        )
+        assert ctx_out is not None
+        self.assertIn("Vertrag kündigen", ctx_out["context"])
+
+    def test_v040_desktop_channel_live_push_and_car_sessions_opt_in(self):
+        # Enable scan_api_sessions -> picks up the seeded api_server session from _seed_state_db!
+        self.cfg_dict["background_radar"].update({
+            "sources": ["recent_sessions"],
+            "scan_api_sessions": True,
+            "notify_via_gateway": True,
+            "notify_channel": "desktop",
+        })
+        injected_sessions: list[tuple[str, str]] = []
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            inject_session_provider=lambda text, sid: (injected_sessions.append((sid, text)) or True),
+            now_provider=lambda: self.now,
+        )
+        radar.record_desktop_session(session_id="local-live-42", platform="desktop")
+        report = radar.run_scan(allow_push=True)
+
+        items = self.store.list_proposals(state="open")
+        car_items = [it for it in items if it["source"] == "car_sessions"]
+        self.assertEqual(len(car_items), 1)
+        self.assertIn("Auto/API", car_items[0]["reason"])
+        self.assertEqual(report.pushed_count, len(items))
+        self.assertEqual(len(injected_sessions), 1)
+        self.assertEqual(injected_sessions[0][0], "local-live-42")
+
 
 if __name__ == "__main__":
     unittest.main()

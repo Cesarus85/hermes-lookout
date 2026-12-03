@@ -23,9 +23,11 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
+import time
 from typing import Any, Callable, Mapping, Optional
 
-from .config import PASSIVE_SURFACES, ProactiveConfig
+from .config import DESKTOP_SURFACES, PASSIVE_SURFACES, ProactiveConfig
 from .conversation_guard import _is_trusted_reminder_mutation
 from .normalize import (
     fingerprint_text,
@@ -121,6 +123,8 @@ class BackgroundRadar:
         hermes_home_provider: Optional[Callable[[], Path]] = None,
         call_mcp_provider: Optional[Callable[[str, str, dict[str, Any]], dict[str, Any]]] = None,
         inject_origin_provider: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
+        inject_session_provider: Optional[Callable[[str, str], bool]] = None,
+        post_message_provider: Optional[Callable[[str], bool]] = None,
         origin_resolver: Optional[Callable[[ProactiveConfig], Optional[dict[str, Any]]]] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
@@ -129,8 +133,83 @@ class BackgroundRadar:
         self._hermes_home_provider = hermes_home_provider or _default_hermes_home
         self._call_mcp_provider = call_mcp_provider
         self._inject_origin_provider = inject_origin_provider
+        self._inject_session_provider = inject_session_provider
+        self._post_message_provider = post_message_provider
         self._origin_resolver = origin_resolver or resolve_home_channel_origin
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
+        self._lock = threading.RLock()
+        self._last_desktop_session_id: str = ""
+        self._last_desktop_seen_mono: float = 0.0
+
+    def clear_runtime_state(self) -> None:
+        with self._lock:
+            self._last_desktop_session_id = ""
+            self._last_desktop_seen_mono = 0.0
+
+    def record_desktop_session(self, *, session_id: str = "", platform: str = "") -> None:
+        """Remember the most recently active Desktop/TUI session purely in memory."""
+        plat = (platform or "").strip().lower()
+        sid = (session_id or "").strip()
+        if not sid or plat not in DESKTOP_SURFACES:
+            return
+        with self._lock:
+            self._last_desktop_session_id = sid
+            self._last_desktop_seen_mono = time.monotonic()
+
+    def active_desktop_session_id(self, *, max_age_seconds: float = 7200.0) -> Optional[str]:
+        with self._lock:
+            if not self._last_desktop_session_id:
+                return None
+            if (time.monotonic() - self._last_desktop_seen_mono) > max_age_seconds:
+                return None
+            return self._last_desktop_session_id
+
+    def on_pre_llm_call_desktop_nudge(
+        self,
+        *,
+        session_id: str = "",
+        user_message: str = "",
+        platform: str = "",
+    ) -> Optional[dict[str, str]]:
+        """Surface unseen open Radar proposals once inside the Hermes Desktop/TUI app.
+
+        Never fires on ``api_server`` (CarPlay) or ``cron`` surfaces. Prefers
+        ``ctx.post_message(...)`` for a crisp, deterministic in-chat card, and falls
+        back to a tiny ``pre_llm_call`` context note if ``post_message`` is unavailable.
+        """
+        plat = (platform or "").strip().lower()
+        if plat not in DESKTOP_SURFACES:
+            return None
+        self.record_desktop_session(session_id=session_id, platform=plat)
+
+        cfg = self._get_config()
+        rcfg = cfg.background_radar
+        if not cfg.is_active or not rcfg.desktop_nudge_on_chat:
+            return None
+        if rcfg.notify_channel == "telegram":
+            return None
+        if (user_message or "").strip().lower().startswith("/proact"):
+            return None
+
+        unshown = self._store.list_unshown_desktop_proposals(limit=rcfg.max_proposals_per_scan)
+        if not unshown:
+            return None
+
+        now_ts = int(self._now_provider().timestamp())
+        ids = [int(p["id"]) for p in unshown]
+        card_text = _format_desktop_card(unshown)
+
+        posted = False
+        if self._post_message_provider is not None:
+            try:
+                posted = bool(self._post_message_provider(card_text))
+            except Exception:
+                posted = False
+
+        self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
+        if posted:
+            return None
+        return {"context": _format_desktop_context_nudge(unshown)}
 
     def discover_vault_paths(self, cfg: Optional[ProactiveConfig] = None) -> list[Path]:
         """Discover configured + Family-Brain markdown vaults strictly read-only."""
@@ -237,6 +316,7 @@ class BackgroundRadar:
                     now_ts=now_ts,
                     similarity_threshold=cfg.conversation_guard.similarity_threshold,
                     trusted_reminder_prefixes=cfg.conversation_guard.trusted_reminder_tool_prefixes,
+                    include_api_sessions=radar_cfg.scan_api_sessions,
                 )
                 candidates.extend(found)
                 if err:
@@ -328,8 +408,6 @@ class BackgroundRadar:
         radar_cfg = cfg.background_radar
         if not cfg.is_active or not radar_cfg.notify_via_gateway:
             return 0, ""
-        if self._inject_origin_provider is None:
-            return 0, "no gateway injector"
 
         pending = self._store.list_unnotified_open_proposals(limit=radar_cfg.max_proposals_per_scan)
         if not pending:
@@ -344,11 +422,31 @@ class BackgroundRadar:
         if radar_cfg.max_pushes_per_day > 0 and pushes_today >= radar_cfg.max_pushes_per_day:
             return 0, f"deferred (daily push cap {pushes_today}/{radar_cfg.max_pushes_per_day})"
 
+        brief = _format_proactive_brief(pending)
+        ids = [int(p["id"]) for p in pending]
+        channel = radar_cfg.notify_channel
+
+        # Desktop-only mode: push to currently open Desktop session if active; else wait for on-chat nudge.
+        if channel == "desktop":
+            sid = self.active_desktop_session_id()
+            if sid and self._inject_session_provider is not None:
+                try:
+                    if bool(self._inject_session_provider(brief, sid)):
+                        self._store.record_radar_push(target_key=f"desktop:{sid}", proposal_ids=ids, now_ts=now_ts)
+                        self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
+                        return len(ids), "pushed to active desktop session"
+                except Exception:
+                    pass
+            return 0, "queued for next desktop chat"
+
+        # Auto / Telegram / Both: push to configured messaging home channel (e.g. Telegram).
+        if self._inject_origin_provider is None:
+            return 0, "no gateway injector"
+
         origin = self.resolve_notify_target(cfg)
         if origin is None:
             return 0, "no home channel configured"
 
-        brief = _format_proactive_brief(pending)
         ok = False
         try:
             ok = bool(self._inject_origin_provider(brief, origin))
@@ -358,7 +456,6 @@ class BackgroundRadar:
             return 0, "gateway injection refused (check allow_gateway_injection: true)"
 
         target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
-        ids = [int(p["id"]) for p in pending]
         self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
         return len(ids), f"pushed to {origin.get('platform')}"
 
@@ -428,6 +525,7 @@ class BackgroundRadar:
         now_ts: int,
         similarity_threshold: float,
         trusted_reminder_prefixes: tuple[str, ...] = (),
+        include_api_sessions: bool = False,
     ) -> tuple[list[CandidateProposal], Optional[str]]:
         state_db = home / "state.db"
         if not state_db.is_file():
@@ -485,7 +583,9 @@ class BackgroundRadar:
 
         results: list[CandidateProposal] = []
         for msg_id, sid, source_label, content in rows:
-            if source_label.strip().lower() in PASSIVE_SURFACES:
+            src_low = source_label.strip().lower()
+            is_api = src_low in {"api_server", "api"}
+            if src_low in PASSIVE_SURFACES and not (include_api_sessions and is_api):
                 continue
             text = content.strip()
             if text.startswith("/"):
@@ -507,11 +607,14 @@ class BackgroundRadar:
 
             snippet = format_preview_snippet(text, max_len=110)
             fp = fingerprint_text(f"session_cue:{normalize_text(snippet, strip_numbers=True)}", strip_numbers=True)
+            prop_source = "car_sessions" if is_api else "recent_sessions"
+            title_prefix = "Offener Punkt aus Auto/API" if is_api else "Offener Punkt aus Chat"
+            reason_prefix = "Weil du kürzlich im Auto/API-Chat sagtest" if is_api else "Weil du kürzlich sagtest"
             results.append(CandidateProposal(
                 fingerprint=fp,
-                source="recent_sessions",
-                title=f"Offener Punkt aus Chat: {format_preview_snippet(text, max_len=70)}",
-                reason=f"Weil du kürzlich sagtest: „{snippet}“ — kein passender Cronjob gefunden.",
+                source=prop_source,
+                title=f"{title_prefix}: {format_preview_snippet(text, max_len=70)}",
+                reason=f"{reason_prefix}: „{snippet}“ — kein passender Cronjob gefunden.",
                 suggested_action="Falls gewünscht, bitte Ares im Chat um eine passende Erinnerung oder einen Watcher.",
                 match_text=text,
             ))
@@ -705,6 +808,29 @@ def resolve_home_channel_origin(cfg: ProactiveConfig) -> Optional[dict[str, Any]
             "user_id": rcfg.notify_user_id or chat_id,
         }
     return None
+
+
+def _format_desktop_card(proposals: list[dict[str, Any]]) -> str:
+    lines = [f"**hermes-proactive Radar ({len(proposals)} offene Hinweise):**"]
+    for it in proposals:
+        lines.append(
+            f"- `#{it['id']}` [{it['source']}] **{it['title']}**\n"
+            f"  *Warum:* {it['reason']}\n"
+            f"  *Vorschlag:* {it['suggested_action']}"
+        )
+    lines.append("*(Antworte einfach normal im Chat oder nutze `/proact inbox decline <id>` zum dauerhaften Ausblenden.)*")
+    return "\n".join(lines)
+
+
+def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
+    lines = [
+        "[hermes-proactive radar — einmaliger Desktop-Hinweis]",
+        "Beantworte zuerst normal die Frage des Nutzers. Hänge ganz am Ende kurz (max. 2–3 Zeilen) "
+        "diese neuen, rein lesend gefundenen Radar-Hinweise an. Führe dafür noch KEINE Tools aus:",
+    ]
+    for it in proposals:
+        lines.append(f"- #{it['id']} ({it['source']}): {it['title']} — Warum: {it['reason']}")
+    return "\n".join(lines)
 
 
 def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:

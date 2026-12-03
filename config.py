@@ -108,6 +108,8 @@ class DeliveryGateConfig:
 
 
 DEFAULT_RADAR_SOURCES: Tuple[str, ...] = ("cron_health", "recent_sessions", "markdown_tasks")
+VALID_NOTIFY_CHANNELS = frozenset({"auto", "telegram", "desktop", "both"})
+DESKTOP_SURFACES = frozenset({"desktop", "local", "tui", "cli"})
 
 
 @dataclass(frozen=True)
@@ -122,10 +124,13 @@ class BackgroundRadarConfig:
     clash_window_minutes: int = 60
     max_proposals_per_scan: int = 5
     sources: Tuple[str, ...] = DEFAULT_RADAR_SOURCES
+    scan_api_sessions: bool = False
     markdown_vault_paths: Tuple[str, ...] = ()
     assignee_filter: Tuple[str, ...] = ()
     mcp_allowlist: Tuple[str, ...] = ()
     notify_via_gateway: bool = False
+    notify_channel: str = "auto"      # auto | telegram | desktop | both
+    desktop_nudge_on_chat: bool = True
     max_pushes_per_day: int = 2
     notify_platform: str = ""
     notify_chat_id: str = ""
@@ -236,6 +241,8 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
     vault_paths = tuple(str(p).strip() for p in (br.get("markdown_vault_paths") or ()) if str(p).strip())
     assignees = tuple(str(a).strip().lower() for a in (br.get("assignee_filter") or ()) if str(a).strip())
     allowlist = tuple(str(s).strip() for s in (br.get("mcp_allowlist") or ()) if str(s).strip())
+    raw_nchan = str(br.get("notify_channel") or "auto").strip().lower()
+    notify_channel = raw_nchan if raw_nchan in VALID_NOTIFY_CHANNELS else "auto"
     radar = BackgroundRadarConfig(
         enabled=_as_bool(br.get("enabled"), False),
         interval_hours=_as_float(br.get("interval_hours"), 12.0, minimum=1.0, maximum=168.0),
@@ -245,10 +252,13 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         clash_window_minutes=_as_int(br.get("clash_window_minutes"), 60, minimum=5, maximum=360),
         max_proposals_per_scan=_as_int(br.get("max_proposals_per_scan"), 5, minimum=1, maximum=25),
         sources=sources,
+        scan_api_sessions=_as_bool(br.get("scan_api_sessions"), False),
         markdown_vault_paths=vault_paths,
         assignee_filter=assignees,
         mcp_allowlist=allowlist,
         notify_via_gateway=_as_bool(br.get("notify_via_gateway"), False),
+        notify_channel=notify_channel,
+        desktop_nudge_on_chat=_as_bool(br.get("desktop_nudge_on_chat"), True),
         max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 2, minimum=0, maximum=20),
         notify_platform=str(br.get("notify_platform") or "").strip().lower(),
         notify_chat_id=str(br.get("notify_chat_id") or "").strip(),

@@ -169,8 +169,11 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 plugin_dir = home / "plugin-data" / "hermes-proactive"
                 self.assertTrue((plugin_dir / "ledger.db").is_file())
 
-                # Verify idle task was registered cleanly in memory and on-demand scan touches no foreign files
+                # Verify idle task and pre_llm_call were registered cleanly in memory
                 self.assertIn("radar", ctx.idle_tasks)
+                self.assertIn("pre_llm_call", ctx.hooks)
+                pre_llm = ctx.hooks["pre_llm_call"][0][0]
+                self.assertIsNone(pre_llm(session_id="local-z1", user_message="Hallo", platform="desktop"))
                 self.assertIn("Read-Only Radar-Scan", slash("scan"))
 
                 # Verify status & doctor & audit commands work

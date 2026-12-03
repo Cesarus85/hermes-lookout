@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .background_radar import BackgroundRadar
-from .config import VALID_MODES, ProactiveConfig
+from .config import VALID_MODES, VALID_NOTIFY_CHANNELS, ProactiveConfig
 from .conversation_guard import detect_native_schedule_cards
 from .normalize import fingerprint_text, normalize_text
 from .store import ProactiveStore, format_timestamp, local_day_start_timestamp
@@ -29,6 +29,9 @@ class ProactiveController:
         radar: Optional[BackgroundRadar] = None,
         set_radar_enabled: Optional[Callable[[bool], None]] = None,
         set_notify_enabled: Optional[Callable[[bool], None]] = None,
+        set_notify_channel: Optional[Callable[[str], None]] = None,
+        set_desktop_nudge: Optional[Callable[[bool], None]] = None,
+        set_car_scan: Optional[Callable[[bool], None]] = None,
         gateway_injection_allowed: Optional[Callable[[], bool]] = None,
         native_cards_detector: Callable[[], bool] = detect_native_schedule_cards,
     ) -> None:
@@ -40,6 +43,9 @@ class ProactiveController:
         self._radar = radar
         self._set_radar_enabled = set_radar_enabled
         self._set_notify_enabled = set_notify_enabled
+        self._set_notify_channel = set_notify_channel
+        self._set_desktop_nudge = set_desktop_nudge
+        self._set_car_scan = set_car_scan
         self._gateway_injection_allowed = gateway_injection_allowed or (lambda: False)
         self._native_cards_detector = native_cards_detector
 
@@ -80,6 +86,9 @@ class ProactiveController:
 
         if sub == "notify":
             return self._handle_notify(tokens[1:])
+
+        if sub == "car":
+            return self._handle_car_toggle(tokens[1:])
 
         if sub in {"shadow-log", "audit"}:
             limit = 15
@@ -180,6 +189,24 @@ class ProactiveController:
             f"ist jetzt **`{'an' if enabled else 'aus'}`**."
         )
 
+    def _handle_car_toggle(self, args: list[str]) -> str:
+        cfg = self._get_config().background_radar
+        if not args or args[0].lower() not in {"on", "off"}:
+            return (
+                f"Auto/API-Sessions (`ares-car`) im Background-Radar: `{'an' if cfg.scan_api_sessions else 'aus'}`.\n"
+                "CarPlay bleibt im Auto immer 100 % passiv (keine Cards/Unterbrechungen); bei `an` liest nur "
+                "der Read-Only-Radar laut gedachte Punkte mit und meldet sie später ruhig in Telegram/Desktop.\n"
+                "Nutzung: `/proact car on|off`"
+            )
+        if self._set_car_scan is None:
+            return "Car-Scan-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
+        enabled = args[0].lower() == "on"
+        self._set_car_scan(enabled)
+        return (
+            f"Read-Only Radar-Scan für Auto/API-Sessions (`ares-car`) ist jetzt **`{'an' if enabled else 'aus'}`** "
+            "(CarPlay selbst bleibt weiter komplett unberührt)."
+        )
+
     def _handle_notify(self, args: list[str]) -> str:
         cfg = self._get_config().background_radar
         sub = args[0].lower() if args else ""
@@ -188,14 +215,35 @@ class ProactiveController:
                 return "Background-Radar ist nicht initialisiert."
             _ok, msg = self._radar.send_test_notification()
             return msg
+        if sub == "channel":
+            if len(args) < 2 or args[1].lower() not in VALID_NOTIFY_CHANNELS:
+                return (
+                    f"Aktueller Notify-Kanal: `{cfg.notify_channel}` "
+                    "(erlaubt: `auto | telegram | desktop | both`)."
+                )
+            if self._set_notify_channel is None:
+                return "Notify-Kanal-Schalter ist nicht konfiguriert."
+            val = args[1].lower()
+            self._set_notify_channel(val)
+            return f"Radar-Benachrichtigungskanal gesetzt auf: **`{val}`**."
+        if sub == "desktop":
+            if len(args) < 2 or args[1].lower() not in {"on", "off"}:
+                return f"Desktop-App-Hinweis beim nächsten Chat: `{'an' if cfg.desktop_nudge_on_chat else 'aus'}` (Nutzung: `/proact notify desktop on|off`)."
+            if self._set_desktop_nudge is None:
+                return "Desktop-Nudge-Schalter ist nicht konfiguriert."
+            enabled = args[1].lower() == "on"
+            self._set_desktop_nudge(enabled)
+            return f"Desktop-App-Hinweis für offene Radar-Funde ist jetzt **`{'an' if enabled else 'aus'}`**."
         if sub not in {"on", "off"}:
             target = self._radar.resolve_notify_target() if self._radar else None
             target_str = f"{target['platform']}" if target else "nicht erkannt"
             perm = "erlaubt" if self._gateway_injection_allowed() else "noch nicht freigegeben"
             return (
                 f"Aktive Radar-Benachrichtigungen: `{'an' if cfg.notify_via_gateway else 'aus'}` "
-                f"(Ziel: `{target_str}`, Limit: `{cfg.max_pushes_per_day}/Tag`, Gateway-Recht: `{perm}`).\n"
-                "Nutzung: `/proact notify on | off | test`"
+                f"(Kanal: `{cfg.notify_channel}`, Home-Channel: `{target_str}`, "
+                f"Desktop-Hinweis: `{'an' if cfg.desktop_nudge_on_chat else 'aus'}`, "
+                f"Limit: `{cfg.max_pushes_per_day}/Tag`, Gateway-Recht: `{perm}`).\n"
+                "Nutzung: `/proact notify on | off | test | channel <auto|telegram|desktop|both> | desktop <on|off>`"
             )
         if self._set_notify_enabled is None:
             return "Notify-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
@@ -211,7 +259,8 @@ class ProactiveController:
             )
         return (
             f"Aktive Radar-Benachrichtigungen für Profil `{self._profile_name_provider()}` sind jetzt **`an`** "
-            f"(max. `{cfg.max_pushes_per_day}/Tag`, außerhalb der Ruhezeiten). Teste optional mit `/proact notify test`."
+            f"(Kanal: `{cfg.notify_channel}`, max. `{cfg.max_pushes_per_day}/Tag`, außerhalb der Ruhezeiten). "
+            "Teste optional mit `/proact notify test`."
         )
 
     def _handle_inbox(self, args: list[str]) -> str:
@@ -294,8 +343,10 @@ class ProactiveController:
             f"- Delivery-Gate (Agent-Cron): `{'an' if cfg.delivery_gate.enabled else 'aus'}` "
             f"(Cap={cfg.delivery_gate.daily_cap_per_target}/Tag, Quiet={qh}, Repeat={cfg.delivery_gate.repeat_threshold}×)",
             f"- Background-Radar (read-only): `{'an' if cfg.background_radar.enabled else 'aus'}` "
-            f"(Quellen={radar_sources}, Intervall={cfg.background_radar.interval_hours}h, "
-            f"Aktiv-Push={'an' if cfg.background_radar.notify_via_gateway else 'aus'})",
+            f"(Quellen={radar_sources}, Auto/API={'an' if cfg.background_radar.scan_api_sessions else 'aus'}, "
+            f"Intervall={cfg.background_radar.interval_hours}h, "
+            f"Aktiv-Push={'an' if cfg.background_radar.notify_via_gateway else 'aus'}/{cfg.background_radar.notify_channel}, "
+            f"Desktop-Hinweis={'an' if cfg.background_radar.desktop_nudge_on_chat else 'aus'})",
             f"- Inbox offen: `{stats['open_proposals']}` | Gemerkte Ablehnungen: `{stats['active_declines']}` "
             f"| Zurückgestellt: `{stats['held_deliveries']}` | Repeat-Streaks (≥2): `{stats['active_repeat_streaks']}`",
             f"- Auditierte Nutzer-Jobs: `{stats['tracked_created_jobs']}`",
@@ -319,15 +370,18 @@ class ProactiveController:
         target = self._radar.resolve_notify_target(cfg) if self._radar else None
         target_desc = f"{target['platform']}" if target else "none"
         gw_perm = "allowed" if self._gateway_injection_allowed() else "not granted (set allow_gateway_injection: true)"
+        desktop_sid = self._radar.active_desktop_session_id() if self._radar else None
         lines = [
             f"hermes-proactive doctor (Profil: {self._profile_name_provider()})",
             f"  mode:                   {cfg.mode}",
             f"  data_dir:               {data_dir} (isolated plugin-data)",
             f"  native_schedule_cards:  {'detected (PR #158289)' if native_cards else 'not present (using plugin approval fallback)'}",
             f"  radar_vaults_readonly:  {', '.join(vaults) if vaults else 'none'}",
-            f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
+            f"  scan_api_sessions:      {'on (ares-car read-only)' if cfg.background_radar.scan_api_sessions else 'off'}",
+            f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (channel={cfg.background_radar.notify_channel}, target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
+            f"  desktop_on_chat_nudge:  {'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'} (active_desktop_session={'yes' if desktop_sid else 'none'})",
             f"  gateway_injection:      {gw_perm}",
-            f"  api_server_surface:     passive by design",
+            f"  api_server_surface:     passive by design (zero cards/nudges in CarPlay)",
             f"  no_agent_cron_coverage: awaiting upstream Step 6 hooks (#57971 / #74546); agent-backed cron runs covered",
             f"  foreign_files_mutated:  none (SOUL.md, MEMORY.md, cron/jobs.json untouched)",
         ]
@@ -384,7 +438,8 @@ class ProactiveController:
             "- `/proact inbox [list|accept <id>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
             "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
             "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
-            "- `/proact notify <on|off|test>` — aktives Anstupsen bei Radar-Funden steuern",
+            "- `/proact notify <on|off|test|channel|desktop>` — aktives Anstupsen (Telegram & Desktop-App)",
+            "- `/proact car <on|off>` — Auto/API-Sessions (`ares-car`) lesend im Radar mitscannen",
             "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
             "- `/proact repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
             "- `/proact budget [reset]` — Tagesbudget & zurückgestellte Updates",
@@ -402,8 +457,10 @@ class ProactiveController:
         sub.add_parser("scan", help="Run a read-only background radar scan immediately")
         p_radar = sub.add_parser("radar", help="Toggle periodic read-only idle scanner (on | off)")
         p_radar.add_argument("state", choices=["on", "off"])
-        p_notify = sub.add_parser("notify", help="Toggle active gateway notifications for radar findings (on | off | test)")
-        p_notify.add_argument("state", choices=["on", "off", "test"])
+        p_notify = sub.add_parser("notify", help="Control active notifications (on | off | test | channel | desktop)")
+        p_notify.add_argument("args", nargs="+")
+        p_car = sub.add_parser("car", help="Toggle read-only radar scanning of Auto/API (ares-car) sessions (on | off)")
+        p_car.add_argument("state", choices=["on", "off"])
         p_audit = sub.add_parser("audit", help="Show recent shadow/audit log entries")
         p_audit.add_argument("--limit", type=int, default=20, help="Number of entries to show")
         p_mode = sub.add_parser("mode", help="Switch operating mode (off | shadow | suggest | full)")
@@ -433,7 +490,10 @@ class ProactiveController:
             print(self._handle_radar_toggle([str(args.state)]))
             return 0
         if cmd == "notify":
-            print(self._handle_notify([str(args.state)]))
+            print(self._handle_notify([str(a) for a in getattr(args, "args", [])]))
+            return 0
+        if cmd == "car":
+            print(self._handle_car_toggle([str(args.state)]))
             return 0
         if cmd == "audit":
             print(self.format_audit(limit=int(getattr(args, "limit", 20))))
