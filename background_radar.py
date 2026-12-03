@@ -500,65 +500,38 @@ class BackgroundRadar:
         ids = [int(p["id"]) for p in pending]
         channel = radar_cfg.notify_channel
 
-        # Desktop-only mode: push to currently open Desktop session if active; else wait for on-chat nudge.
+        # Desktop-only mode: never push to Telegram and never rely on blind `inject_message`
+        # into stale `local-*` session IDs (which can return True without rendering in the
+        # active Desktop tab). Leave `desktop_shown_at` NULL so the verified on-chat Desktop
+        # nudge (`on_pre_llm_call_desktop_nudge`) delivers reliably in whichever tab the user
+        # actually chats in next.
         if channel == "desktop":
-            sid = self.active_desktop_session_id()
-            if sid and self._inject_session_provider is not None:
-                try:
-                    if bool(self._inject_session_provider(brief, sid)):
-                        self._store.record_radar_push(target_key=f"desktop:{sid}", proposal_ids=ids, now_ts=now_ts)
-                        self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
-                        return len(ids), "pushed to active desktop session"
-                except Exception:
-                    pass
             return 0, "queued for next desktop chat"
 
         # Auto / Telegram / Both: push to configured messaging home channel (e.g. Telegram).
-        notes: list[str] = []
-        pushed_any = False
+        # Note: in `both` mode, `record_radar_push` sets `notified_at` (for Telegram) while
+        # intentionally leaving `desktop_shown_at` NULL so the on-chat Desktop nudge ALSO
+        # surfaces the finding once inside the Hermes Desktop app.
+        if self._inject_origin_provider is None:
+            return 0, "no gateway injector"
 
-        if self._inject_origin_provider is not None:
-            origin = self.resolve_notify_target(cfg)
-            if origin is not None:
-                ok = False
-                try:
-                    ok = bool(self._inject_origin_provider(brief, origin))
-                except Exception:
-                    ok = False
-                if ok:
-                    target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
-                    self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
-                    pushed_any = True
-                    notes.append(f"pushed to {origin.get('platform')}")
-                else:
-                    notes.append("gateway injection refused (check allow_gateway_injection: true)")
-            else:
-                notes.append("no home channel configured")
-        else:
-            notes.append("no gateway injector")
+        origin = self.resolve_notify_target(cfg)
+        if origin is None:
+            return 0, "no home channel configured"
 
-        # In `both` mode, also push immediately to the active Desktop session if one is open;
-        # otherwise leave `desktop_shown_at` NULL so the on-chat Desktop nudge fires next turn.
+        ok = False
+        try:
+            ok = bool(self._inject_origin_provider(brief, origin))
+        except Exception:
+            ok = False
+        if not ok:
+            return 0, "gateway injection refused (check allow_gateway_injection: true)"
+
+        target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
+        self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
         if channel == "both":
-            sid = self.active_desktop_session_id()
-            desktop_ok = False
-            if sid and self._inject_session_provider is not None:
-                try:
-                    desktop_ok = bool(self._inject_session_provider(brief, sid))
-                except Exception:
-                    desktop_ok = False
-            if desktop_ok:
-                if not pushed_any:
-                    self._store.record_radar_push(target_key=f"desktop:{sid}", proposal_ids=ids, now_ts=now_ts)
-                self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
-                pushed_any = True
-                notes.append("pushed to active desktop session")
-            else:
-                notes.append("queued for next desktop chat")
-
-        if pushed_any:
-            return len(ids), " + ".join(notes)
-        return 0, "; ".join(notes)
+            return len(ids), f"pushed to {origin.get('platform')} + queued for next desktop chat"
+        return len(ids), f"pushed to {origin.get('platform')}"
 
     # ── Source 1: cron_health (deterministic, 0 tokens) ───────────────────
 

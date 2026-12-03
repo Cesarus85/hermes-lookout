@@ -432,7 +432,7 @@ class TestBackgroundRadar(unittest.TestCase):
         assert ctx_out is not None
         self.assertIn("Vertrag kündigen", ctx_out["context"])
 
-    def test_v040_desktop_channel_live_push_and_car_sessions_opt_in(self):
+    def test_v040_desktop_channel_queues_for_nudge_and_car_sessions_opt_in(self):
         # Enable scan_api_sessions -> picks up the seeded api_server session from _seed_state_db!
         self.cfg_dict["background_radar"].update({
             "sources": ["recent_sessions"],
@@ -440,24 +440,30 @@ class TestBackgroundRadar(unittest.TestCase):
             "notify_via_gateway": True,
             "notify_channel": "desktop",
         })
-        injected_sessions: list[tuple[str, str]] = []
+        tg_pushes: list = []
+        posted_cards: list[str] = []
         radar = BackgroundRadar(
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             hermes_home_provider=lambda: self.home,
-            inject_session_provider=lambda text, sid: (injected_sessions.append((sid, text)) or True),
+            inject_origin_provider=lambda text, origin: (tg_pushes.append((origin, text)) or True),
+            post_message_provider=lambda text: (posted_cards.append(text) or True),
             now_provider=lambda: self.now,
         )
-        radar.record_desktop_session(session_id="local-live-42", platform="desktop")
         report = radar.run_scan(allow_push=True)
 
         items = self.store.list_proposals(state="open")
         car_items = [it for it in items if it["source"] == "car_sessions"]
         self.assertEqual(len(car_items), 1)
         self.assertIn("Auto/API", car_items[0]["reason"])
-        self.assertEqual(report.pushed_count, len(items))
-        self.assertEqual(len(injected_sessions), 1)
-        self.assertEqual(injected_sessions[0][0], "local-live-42")
+        # Desktop-only NEVER pushes to Telegram and NEVER pre-marks desktop_shown_at!
+        self.assertEqual(len(tg_pushes), 0)
+        self.assertEqual(report.pushed_count, 0)
+        self.assertEqual(len(self.store.list_unshown_desktop_proposals(limit=10)), len(items))
+        # On next real Desktop chat message, the verified on-chat nudge delivers once!
+        radar.on_pre_llm_call_desktop_nudge(session_id="local-tab-2", user_message="Moin", platform="local")
+        self.assertEqual(len(posted_cards), 1)
+        self.assertEqual(self.store.list_unshown_desktop_proposals(limit=10), [])
 
     def test_v041_external_finding_ingestion_respects_declines_and_dedup(self):
         payload = {
@@ -573,10 +579,8 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIsNotNone(pid)
         self.assertEqual(len(tg_pushes), 1)
         self.assertEqual(tg_pushes[0][0]["platform"], "telegram")
-        self.assertEqual(len(desk_pushes), 1)
-        self.assertEqual(desk_pushes[0][0], "local-live-99")
-        # Already live-pushed to desktop -> no duplicate on-chat nudge!
-        self.assertEqual(self.store.list_unshown_desktop_proposals(limit=5), [])
+        # In `both` mode, desktop_shown_at stays NULL until the user's real active Desktop chat turn!
+        self.assertEqual(len(self.store.list_unshown_desktop_proposals(limit=5)), 1)
 
     def test_v044_two_distinct_mails_from_same_sender_not_deduplicated(self):
         p1 = self.radar.ingest_external_finding(
