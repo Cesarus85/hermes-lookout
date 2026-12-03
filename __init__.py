@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 
 def register(ctx: Any) -> None:
@@ -39,6 +39,9 @@ def register(ctx: Any) -> None:
 
     def _set_notify_channel(channel: str) -> None:
         ctx.set_config("background_radar.notify_channel", str(channel))
+
+    def _set_notify_limit(limit: int) -> None:
+        ctx.set_config("background_radar.max_pushes_per_day", int(limit))
 
     def _set_desktop_nudge(enabled: bool) -> None:
         ctx.set_config("background_radar.desktop_nudge_on_chat", bool(enabled))
@@ -135,6 +138,7 @@ def register(ctx: Any) -> None:
         set_radar_enabled=_set_radar_enabled,
         set_notify_enabled=_set_notify_enabled,
         set_notify_channel=_set_notify_channel,
+        set_notify_limit=_set_notify_limit,
         set_desktop_nudge=_set_desktop_nudge,
         set_car_scan=_set_car_scan,
         set_aggregate_profiles=_set_aggregate_profiles,

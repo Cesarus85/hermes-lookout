@@ -34,7 +34,7 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
    * **Per-Target Tagesbudget + Quiet Hours + Held-Digest:** Atomares SQLite-Ledger (`BEGIN IMMEDIATE`) pro Ziel; Überlauf und Nacht-Meldungen (`22:00-07:30`) werden geparkt und an die nächste reguläre Nachricht angehängt.
    * **Fail-Open-Bypass:** `[CRON_FAILURE]`, beobachtete Tool-Fehler und explizite One-Shot-Jobs werden niemals unterdrückt.
 4. **Steuerung & Rollback (`commands`)**
-   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|dismiss|decline <id>] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|desktop <on|off>> | car <on|off> | funnel <list|add|remove|clear> | declines | repeats | budget | audit | doctor`
+   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|dismiss|decline <id>] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|limit <0..100>|desktop <on|off>> | car <on|off> | funnel <list|add|remove|clear> | declines | repeats | budget | audit | doctor`
    * Im Terminal: `hermes proactive status | mode | inbox | scan | radar | notify | car | funnel | doctor | audit | teardown --purge`
 
 ## Ein-Befehl-Installation (auf jeder Hermes-Installation)

@@ -768,6 +768,25 @@ class TestBackgroundRadar(unittest.TestCase):
         after_hash = hashlib.sha256(peer_db_file.read_bytes()).hexdigest()
         self.assertEqual(before_hash, after_hash)
 
+    def test_v051_notify_limit_slash_command(self):
+        saved: list[int] = []
+        ctrl = ProactiveController(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            set_mode=lambda _m: None,
+            profile_name_provider=lambda: "ares",
+            on_clear_runtime=lambda: None,
+            radar=self.radar,
+            set_notify_limit=lambda v: (saved.append(v), self.cfg_dict["background_radar"].__setitem__("max_pushes_per_day", v)),
+        )
+        out20 = ctrl.handle_slash("notify limit 20")
+        self.assertIn("20/Tag", out20)
+        self.assertEqual(saved[-1], 20)
+        self.assertEqual(load_proactive_config(self.cfg_dict).background_radar.max_pushes_per_day, 20)
+        out0 = ctrl.handle_slash("notify limit 0")
+        self.assertIn("unbegrenzt", out0)
+        self.assertEqual(saved[-1], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

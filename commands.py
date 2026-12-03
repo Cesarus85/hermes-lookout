@@ -30,6 +30,7 @@ class ProactiveController:
         set_radar_enabled: Optional[Callable[[bool], None]] = None,
         set_notify_enabled: Optional[Callable[[bool], None]] = None,
         set_notify_channel: Optional[Callable[[str], None]] = None,
+        set_notify_limit: Optional[Callable[[int], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
         set_car_scan: Optional[Callable[[bool], None]] = None,
         set_aggregate_profiles: Optional[Callable[[list[str]], None]] = None,
@@ -45,6 +46,7 @@ class ProactiveController:
         self._set_radar_enabled = set_radar_enabled
         self._set_notify_enabled = set_notify_enabled
         self._set_notify_channel = set_notify_channel
+        self._set_notify_limit = set_notify_limit
         self._set_desktop_nudge = set_desktop_nudge
         self._set_car_scan = set_car_scan
         self._set_aggregate_profiles = set_aggregate_profiles
@@ -279,6 +281,21 @@ class ProactiveController:
             val = args[1].lower()
             self._set_notify_channel(val)
             return f"Radar-Benachrichtigungskanal gesetzt auf: **`{val}`**."
+        if sub == "limit":
+            if len(args) < 2 or not args[1].isdigit():
+                cur_label = "unbegrenzt" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/Tag"
+                return (
+                    f"Aktuelles Radar-Push-Limit: `{cur_label}` "
+                    "(Nutzung: `/proact notify limit <0..100>`, wobei `0` = unbegrenzt)."
+                )
+            if self._set_notify_limit is None:
+                return "Push-Limit-Schalter ist nicht konfiguriert."
+            val = int(args[1])
+            if val < 0 or val > 100:
+                return "Erlaubter Bereich für Push-Limit: `0` (unbegrenzt) bis `100` pro Tag."
+            self._set_notify_limit(val)
+            label = "unbegrenzt" if val == 0 else f"{val}/Tag"
+            return f"Radar-Push-Limit gesetzt auf: **`{label}`**."
         if sub == "desktop":
             if len(args) < 2 or args[1].lower() not in {"on", "off"}:
                 return f"Desktop-App-Hinweis beim nächsten Chat: `{'an' if cfg.desktop_nudge_on_chat else 'aus'}` (Nutzung: `/proact notify desktop on|off`)."
@@ -291,12 +308,13 @@ class ProactiveController:
             target = self._radar.resolve_notify_target() if self._radar else None
             target_str = f"{target['platform']}" if target else "nicht erkannt"
             perm = "erlaubt" if self._gateway_injection_allowed() else "noch nicht freigegeben"
+            limit_label = "unbegrenzt" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/Tag"
             return (
                 f"Aktive Radar-Benachrichtigungen: `{'an' if cfg.notify_via_gateway else 'aus'}` "
                 f"(Kanal: `{cfg.notify_channel}`, Home-Channel: `{target_str}`, "
                 f"Desktop-Hinweis: `{'an' if cfg.desktop_nudge_on_chat else 'aus'}`, "
-                f"Limit: `{cfg.max_pushes_per_day}/Tag`, Gateway-Recht: `{perm}`).\n"
-                "Nutzung: `/proact notify on | off | test | channel <auto|telegram|desktop|both> | desktop <on|off>`"
+                f"Limit: `{limit_label}`, Gateway-Recht: `{perm}`).\n"
+                "Nutzung: `/proact notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off>`"
             )
         if self._set_notify_enabled is None:
             return "Notify-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
@@ -496,7 +514,7 @@ class ProactiveController:
             "- `/proact inbox [list|accept <id>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
             "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
             "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
-            "- `/proact notify <on|off|test|channel|desktop>` — aktives Anstupsen (Telegram & Desktop-App)",
+            "- `/proact notify <on|off|test|channel|limit|desktop>` — aktives Anstupsen (Telegram & App)",
             "- `/proact car <on|off>` — Auto/API-Sessions (`ares-car`) lesend im Radar mitscannen",
             "- `/proact funnel [list|add <profil>|remove <profil>|clear]` — Multi-Profil-Trichter (read-only)",
             "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
