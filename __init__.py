@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 
 
 def register(ctx: Any) -> None:
@@ -94,13 +94,6 @@ def register(ctx: Any) -> None:
         except Exception:
             return False
 
-    def _post_message_safe(text: str) -> bool:
-        try:
-            handle = ctx.post_message(text)
-            return bool(getattr(handle, "ok", False))
-        except Exception:
-            return False
-
     guard = ConversationGuard(
         store=store,
         get_config=_get_config,
@@ -123,7 +116,6 @@ def register(ctx: Any) -> None:
         call_mcp_provider=_call_mcp_safe if hasattr(ctx, "call_mcp") else None,
         inject_origin_provider=_inject_origin_safe if hasattr(ctx, "inject_message") else None,
         inject_session_provider=_inject_session_safe if hasattr(ctx, "inject_message") else None,
-        post_message_provider=_post_message_safe if hasattr(ctx, "post_message") else None,
     )
 
     def _clear_all_runtime() -> None:

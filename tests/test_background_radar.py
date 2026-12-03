@@ -395,13 +395,14 @@ class TestBackgroundRadar(unittest.TestCase):
         )
         self.assertEqual(len(posted_cards), 0)
 
-        # 3. Fires once on normal Desktop message via post_message, then never repeats
+        # 3. Fires once on normal Desktop/iOS message via interactive pre_llm_call context (never out-of-band post_message)
         res = radar.on_pre_llm_call_desktop_nudge(
             session_id="local-1", user_message="Guten Morgen Ares", platform="desktop"
         )
-        self.assertIsNone(res)  # posted directly, no prompt bloat
-        self.assertEqual(len(posted_cards), 1)
-        self.assertIn("TÜV Termin", posted_cards[0])
+        assert res is not None
+        self.assertIn("TÜV Termin", res["context"])
+        self.assertIn("Vorschlag:", res["context"])
+        self.assertEqual(len(posted_cards), 0)
 
         # Second turn in Desktop -> already shown, stays silent
         self.assertIsNone(
@@ -409,9 +410,8 @@ class TestBackgroundRadar(unittest.TestCase):
                 session_id="local-1", user_message="Noch was", platform="desktop"
             )
         )
-        self.assertEqual(len(posted_cards), 1)
 
-        # 4. Fallback to pre_llm_call context injection when post_message fails
+        # 4. Subsequent new proposal is surfaced interactively in the next turn
         self.store.upsert_proposal(
             fingerprint="fp-desktop-2",
             source="car_sessions",
@@ -423,7 +423,6 @@ class TestBackgroundRadar(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             hermes_home_provider=lambda: self.home,
-            post_message_provider=lambda _txt: False,
             now_provider=lambda: self.now,
         )
         ctx_out = radar_fallback.on_pre_llm_call_desktop_nudge(
@@ -441,13 +440,11 @@ class TestBackgroundRadar(unittest.TestCase):
             "notify_channel": "desktop",
         })
         tg_pushes: list = []
-        posted_cards: list[str] = []
         radar = BackgroundRadar(
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             hermes_home_provider=lambda: self.home,
             inject_origin_provider=lambda text, origin: (tg_pushes.append((origin, text)) or True),
-            post_message_provider=lambda text: (posted_cards.append(text) or True),
             now_provider=lambda: self.now,
         )
         report = radar.run_scan(allow_push=True)
@@ -460,9 +457,10 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(len(tg_pushes), 0)
         self.assertEqual(report.pushed_count, 0)
         self.assertEqual(len(self.store.list_unshown_desktop_proposals(limit=10)), len(items))
-        # On next real Desktop chat message, the verified on-chat nudge delivers once!
-        radar.on_pre_llm_call_desktop_nudge(session_id="local-tab-2", user_message="Moin", platform="local")
-        self.assertEqual(len(posted_cards), 1)
+        # On next real Desktop/iOS chat message, the interactive context nudge delivers once!
+        nudge = radar.on_pre_llm_call_desktop_nudge(session_id="local-tab-2", user_message="Moin", platform="local")
+        assert nudge is not None
+        self.assertIn("context", nudge)
         self.assertEqual(self.store.list_unshown_desktop_proposals(limit=10), [])
 
     def test_v041_external_finding_ingestion_respects_declines_and_dedup(self):

@@ -171,11 +171,12 @@ class BackgroundRadar:
         user_message: str = "",
         platform: str = "",
     ) -> Optional[dict[str, str]]:
-        """Surface unseen open Radar proposals once inside the Hermes Desktop/TUI app.
+        """Surface unseen open Radar proposals once inside the Hermes Desktop/iOS/TUI app.
 
-        Never fires on ``api_server`` (CarPlay) or ``cron`` surfaces. Prefers
-        ``ctx.post_message(...)`` for a crisp, deterministic in-chat card, and falls
-        back to a tiny ``pre_llm_call`` context note if ``post_message`` is unavailable.
+        Never fires on ``api_server`` (CarPlay) or ``cron`` surfaces. Always returns a
+        concise ``pre_llm_call`` context note (rather than out-of-band ``post_message``)
+        so the assistant writes the hint into the real session history and the user can
+        immediately reply and interact with it in the next turn.
         """
         plat = (platform or "").strip().lower()
         if plat not in DESKTOP_SURFACES:
@@ -197,18 +198,7 @@ class BackgroundRadar:
 
         now_ts = int(self._now_provider().timestamp())
         ids = [int(p["id"]) for p in unshown]
-        card_text = _format_desktop_card(unshown)
-
-        posted = False
-        if self._post_message_provider is not None:
-            try:
-                posted = bool(self._post_message_provider(card_text))
-            except Exception:
-                posted = False
-
         self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
-        if posted:
-            return None
         return {"context": _format_desktop_context_nudge(unshown)}
 
     def discover_vault_paths(self, cfg: Optional[ProactiveConfig] = None) -> list[Path]:
@@ -898,12 +888,15 @@ def _format_desktop_card(proposals: list[dict[str, Any]]) -> str:
 
 def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
     lines = [
-        "[hermes-proactive radar — einmaliger Desktop-Hinweis]",
-        "Beantworte zuerst normal die Frage des Nutzers. Hänge ganz am Ende kurz (max. 2–3 Zeilen) "
-        "diese neuen, rein lesend gefundenen Radar-Hinweise an. Führe dafür noch KEINE Tools aus:",
+        "[hermes-proactive radar — einmaliger interaktiver App-Hinweis]",
+        "Beantworte zuerst normal die Frage des Nutzers. Hänge ganz am Ende kurz (max. 2–4 Zeilen) "
+        "diese neuen, rein lesend gefundenen Radar-Hinweise an und frage knapp, ob du etwas davon "
+        "übernehmen sollst (damit der Nutzer direkt darauf antworten kann). Führe dafür noch KEINE Schreib-Tools aus:",
     ]
     for it in proposals:
-        lines.append(f"- #{it['id']} ({it['source']}): {it['title']} — Warum: {it['reason']}")
+        action = str(it.get("suggested_action") or "").strip()
+        suffix = f" | Vorschlag: {action}" if action else ""
+        lines.append(f"- #{it['id']} ({it['source']}): {it['title']} — Warum: {it['reason']}{suffix}")
     return "\n".join(lines)
 
 
