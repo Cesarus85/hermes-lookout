@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -640,13 +641,29 @@ def _format_schedule_line(schedule_raw: Any, repeat_raw: Any) -> str:
     return f"{base} ({rep})"
 
 
+_TERMINAL_CALENDAR_MUTATION_RE = re.compile(
+    r"(?:google_api\.py|gws_bridge\.py|\bgog\b|\bgcalcli\b)[^\n]{0,160}"
+    r"\b(?:calendar|cal|events?)\b[^\n]{0,120}\b(?:create|add|insert|update|quick|new|set)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_trusted_reminder_mutation(
     tool_name: str,
     args: Optional[Mapping[str, Any]],
     prefixes: tuple[str, ...],
 ) -> bool:
     name = (tool_name or "").strip().lower()
-    if not name or not prefixes:
+    if not name:
+        return False
+    # Recognize skill-backed calendar/reminder CLIs invoked through terminal/execute_code
+    # (e.g. google-workspace skill: `google_api.py calendar create ...`).
+    if name in {"terminal", "execute_code", "bash", "shell"} and isinstance(args, Mapping):
+        cmd_text = str(args.get("command") or args.get("code") or args.get("cmd") or "")
+        if cmd_text and _TERMINAL_CALENDAR_MUTATION_RE.search(cmd_text):
+            return True
+        return False
+    if not prefixes:
         return False
     if not any(name.startswith(p) or f"__{p}" in name for p in prefixes):
         return False

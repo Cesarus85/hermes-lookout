@@ -617,6 +617,24 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIsNotNone(p2)
         self.assertIsNone(p3_dup)
 
+    def test_v046_phantom_guard_recognizes_terminal_google_calendar_skill(self):
+        from hermes_proactive_pkg.conversation_guard import _is_trusted_reminder_mutation
+        self.assertTrue(
+            _is_trusted_reminder_mutation(
+                "terminal",
+                {"command": "python3 ~/.hermes/skills/productivity/google-workspace/scripts/google_api.py calendar create --summary 'Zahnarzt'"},
+                ("family_brain", "calendar"),
+            )
+        )
+        # Read-only calendar list via terminal must NOT bypass phantom guard
+        self.assertFalse(
+            _is_trusted_reminder_mutation(
+                "terminal",
+                {"command": "python3 google_api.py calendar list"},
+                ("family_brain", "calendar"),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
