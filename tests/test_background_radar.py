@@ -538,6 +538,46 @@ class TestBackgroundRadar(unittest.TestCase):
             else:
                 os.environ["HERMES_HOME"] = orig_home
 
+    def test_v043_both_channel_live_dual_push_and_calendar_first_guidance(self):
+        from hermes_proactive_pkg.conversation_guard import PROACTIVE_GUIDANCE_TEXT
+        self.assertIn("Calendar FIRST", PROACTIVE_GUIDANCE_TEXT)
+        self.assertLessEqual(len(PROACTIVE_GUIDANCE_TEXT), 1200)
+
+        self.cfg_dict["background_radar"].update({
+            "notify_via_gateway": True,
+            "notify_channel": "both",
+            "notify_platform": "telegram",
+            "notify_chat_id": "123456",
+        })
+        tg_pushes: list[tuple[dict, str]] = []
+        desk_pushes: list[tuple[str, str]] = []
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            inject_origin_provider=lambda text, origin: (tg_pushes.append((dict(origin), text)) or True),
+            inject_session_provider=lambda text, sid: (desk_pushes.append((sid, text)) or True),
+            now_provider=lambda: self.now,
+        )
+        radar.record_desktop_session(session_id="local-live-99", platform="desktop")
+        pid = radar.ingest_external_finding(
+            {
+                "fingerprint": "mail-zahnarzt-dual",
+                "source": "mail",
+                "title": "Wichtige Mail: Termin Zahnarzt",
+                "reason": "Ungelesene Mail von Stefan",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=True,
+        )
+        self.assertIsNotNone(pid)
+        self.assertEqual(len(tg_pushes), 1)
+        self.assertEqual(tg_pushes[0][0]["platform"], "telegram")
+        self.assertEqual(len(desk_pushes), 1)
+        self.assertEqual(desk_pushes[0][0], "local-live-99")
+        # Already live-pushed to desktop -> no duplicate on-chat nudge!
+        self.assertEqual(self.store.list_unshown_desktop_proposals(limit=5), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -512,24 +512,51 @@ class BackgroundRadar:
             return 0, "queued for next desktop chat"
 
         # Auto / Telegram / Both: push to configured messaging home channel (e.g. Telegram).
-        if self._inject_origin_provider is None:
-            return 0, "no gateway injector"
+        notes: list[str] = []
+        pushed_any = False
 
-        origin = self.resolve_notify_target(cfg)
-        if origin is None:
-            return 0, "no home channel configured"
+        if self._inject_origin_provider is not None:
+            origin = self.resolve_notify_target(cfg)
+            if origin is not None:
+                ok = False
+                try:
+                    ok = bool(self._inject_origin_provider(brief, origin))
+                except Exception:
+                    ok = False
+                if ok:
+                    target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
+                    self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
+                    pushed_any = True
+                    notes.append(f"pushed to {origin.get('platform')}")
+                else:
+                    notes.append("gateway injection refused (check allow_gateway_injection: true)")
+            else:
+                notes.append("no home channel configured")
+        else:
+            notes.append("no gateway injector")
 
-        ok = False
-        try:
-            ok = bool(self._inject_origin_provider(brief, origin))
-        except Exception:
-            ok = False
-        if not ok:
-            return 0, "gateway injection refused (check allow_gateway_injection: true)"
+        # In `both` mode, also push immediately to the active Desktop session if one is open;
+        # otherwise leave `desktop_shown_at` NULL so the on-chat Desktop nudge fires next turn.
+        if channel == "both":
+            sid = self.active_desktop_session_id()
+            desktop_ok = False
+            if sid and self._inject_session_provider is not None:
+                try:
+                    desktop_ok = bool(self._inject_session_provider(brief, sid))
+                except Exception:
+                    desktop_ok = False
+            if desktop_ok:
+                if not pushed_any:
+                    self._store.record_radar_push(target_key=f"desktop:{sid}", proposal_ids=ids, now_ts=now_ts)
+                self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
+                pushed_any = True
+                notes.append("pushed to active desktop session")
+            else:
+                notes.append("queued for next desktop chat")
 
-        target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
-        self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
-        return len(ids), f"pushed to {origin.get('platform')}"
+        if pushed_any:
+            return len(ids), " + ".join(notes)
+        return 0, "; ".join(notes)
 
     # ── Source 1: cron_health (deterministic, 0 tokens) ───────────────────
 

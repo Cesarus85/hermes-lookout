@@ -34,14 +34,18 @@ PROACTIVE_GUIDANCE_SECTION_ID = "hermes-proactive.scheduling-guidance"
 # Evaluated guidance derived from NousResearch/hermes-agent#158538 (AtlasOmnia / Cesarus85 findings).
 PROACTIVE_GUIDANCE_TEXT = (
     "Proactive scheduling rules:\n"
-    "- When the user mentions an upcoming moment they may need help with (an appointment, flight, "
-    "deadline, or owed reply), first call `cronjob_manage(action='list')` to check existing jobs.\n"
-    "- Update a matching existing job instead of creating a duplicate.\n"
+    "- Source-of-truth hierarchy: for fixed-time appointments (date + time/location: doctor, haircut, "
+    "training, meetings, travel), prefer the user's Calendar FIRST as primary source of truth whenever "
+    "a calendar tool or skill is available. Use Family Brain / notes / task vaults for tasks without "
+    "fixed time slots, projects, or background notes, and `cronjob_manage` only for proactive reminders "
+    "or recurring watchers.\n"
+    "- Before creating a cron reminder/watcher, call `cronjob_manage(action='list')` to check existing "
+    "jobs and update a matching job instead of creating a duplicate.\n"
     "- Do NOT create jobs for other people's plans, things already finished, routines the user already "
     "keeps, general questions, or topics the user explicitly opted out of.\n"
     "- For recurring watchers, include a clear silence condition (`[SILENT]` when nothing changed) "
     "and an end condition, and prefer `monitor_script` / `monitor_url` so idle ticks cost zero tokens.\n"
-    "- Never claim you scheduled or created a reminder unless `cronjob_manage` actually succeeded in this turn."
+    "- Never claim you scheduled or created a reminder unless the scheduling tool actually succeeded in this turn."
 )
 
 _EXPLICIT_DENY_CHOICES = frozenset({
