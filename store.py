@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from .normalize import (
     extract_entity_anchors,
+    meaningful_tokens,
     normalize_text,
     shared_meaningful_token_count,
     text_similarity,
@@ -312,7 +313,18 @@ class ProactiveStore:
             if row["fingerprint"] == fingerprint:
                 return dict(row)
             if summary_text and row["summary"]:
-                if text_similarity(summary_text, row["summary"]) >= similarity_threshold:
+                cand_summary_core = _strip_proposal_prefix(summary_text)
+                row_summary_core = _strip_proposal_prefix(str(row["summary"]))
+                if text_similarity(cand_summary_core, row_summary_core) >= similarity_threshold:
+                    return dict(row)
+                # Catch short 2-word declined topics re-proposed with extra words or swapped order
+                # (e.g. declined "Termin Zahnarzt" vs new "Zahnarzt Termin Erinnerung"), while never
+                # colliding distinct topics like "Termin Autohaus".
+                cand_core_toks = meaningful_tokens(cand_summary_core)
+                row_core_toks = meaningful_tokens(row_summary_core)
+                if min(len(cand_core_toks), len(row_core_toks)) >= 2 and (
+                    cand_core_toks <= row_core_toks or row_core_toks <= cand_core_toks
+                ):
                     return dict(row)
             row_combined = f"{row['summary']} {row['prompt_norm']}"
             # High-specificity anchor match (e.g. #158538 or hermes-agent) + at least 1 shared topic token
@@ -321,13 +333,15 @@ class ProactiveStore:
                 if shared_meaningful_token_count(f"{summary_text} {prompt_text}", row_combined) >= 2:
                     return dict(row)
             if norm_prompt and row["prompt_norm"]:
-                if text_similarity(norm_prompt, row["prompt_norm"]) >= similarity_threshold:
+                cand_p_core = _strip_proposal_prefix(prompt_text)
+                row_p_core = _strip_proposal_prefix(str(row["prompt_norm"]))
+                if text_similarity(cand_p_core, row_p_core) >= similarity_threshold:
                     return dict(row)
                 # Length-invariant overlap catches a short re-proposal matching a verbose declined prompt
-                if token_overlap_score(prompt_text, row["prompt_norm"]) >= 0.68:
+                if token_overlap_score(cand_p_core, row_p_core) >= 0.68:
                     return dict(row)
                 # Many shared rare topic tokens (e.g. github + issue + hermes + agent + kommentar)
-                if shared_meaningful_token_count(prompt_text, row_combined) >= 4:
+                if shared_meaningful_token_count(cand_p_core, _strip_proposal_prefix(row_combined)) >= 4:
                     return dict(row)
         return None
 
@@ -977,11 +991,15 @@ def format_timestamp(ts: int) -> str:
 
 _PROPOSAL_PREFIXES = (
     "wichtige mail:",
+    "wichtige mail ",
     "mail ↔ kalender abgleich:",
+    "mail kalender abgleich ",
     "wichtiger termin bald:",
+    "wichtiger termin bald ",
     "termin-überschneidung:",
     "knapper termin-puffer:",
     "offener punkt aus chat:",
+    "offener punkt aus chat ",
     "aufgabe überfällig:",
     "aufgabe bald fällig:",
     "aufgaben-konflikt:",

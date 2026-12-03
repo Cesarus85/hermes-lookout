@@ -635,6 +635,41 @@ class TestBackgroundRadar(unittest.TestCase):
             )
         )
 
+    def test_v047_short_two_word_declined_mail_topic_blocks_expanded_reproposal(self):
+        self.store.record_decline(
+            fingerprint="dec-zahnarzt",
+            target_key="*",
+            schedule_norm="",
+            prompt_norm="wichtige mail termin zahnarzt",
+            summary="Wichtige Mail: Termin Zahnarzt",
+        )
+        # Re-ordered / expanded same topic -> MUST be blocked
+        self.assertIsNone(
+            self.radar.ingest_external_finding(
+                {
+                    "fingerprint": "new-zahnarzt-2",
+                    "source": "mail",
+                    "title": "Wichtige Mail: Zahnarzt Termin Erinnerung",
+                    "reason": "Ungelesene Mail von Praxis",
+                    "suggested_action": "Kalender",
+                },
+                allow_push=False,
+            )
+        )
+        # Different 2-word topic ("Termin Autohaus") -> MUST still pass!
+        self.assertIsNotNone(
+            self.radar.ingest_external_finding(
+                {
+                    "fingerprint": "new-autohaus",
+                    "source": "mail",
+                    "title": "Wichtige Mail: Termin Autohaus",
+                    "reason": "Ungelesene Mail von Autohaus",
+                    "suggested_action": "Kalender",
+                },
+                allow_push=False,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
