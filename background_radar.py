@@ -369,7 +369,15 @@ class BackgroundRadar:
         for source in radar_cfg.sources:
             if source == "cron_health":
                 scanned.append("cron_health")
-                candidates.extend(self._scan_cron_health(jobs))
+                candidates.extend(
+                    self._scan_cron_health(
+                        jobs,
+                        home=home,
+                        now_dt=now_dt,
+                        stale_grace_hours=radar_cfg.stale_job_grace_hours,
+                        stale_ticker_minutes=radar_cfg.stale_ticker_minutes,
+                    )
+                )
             elif source == "recent_sessions":
                 scanned.append("recent_sessions")
                 found, err = self._scan_recent_sessions(
@@ -397,6 +405,15 @@ class BackgroundRadar:
                 found, mcp_errors = self._scan_mcp_sources(radar_cfg.mcp_allowlist)
                 candidates.extend(found)
                 errors.extend(mcp_errors)
+
+        if radar_cfg.aggregate_profiles:
+            scanned.append("peer_profiles")
+            peer_found, peer_errors = self._scan_peer_profiles(
+                home=home,
+                peers=radar_cfg.aggregate_profiles,
+            )
+            candidates.extend(peer_found)
+            errors.extend(peer_errors)
 
         created_ids: list[int] = []
         skipped_declined = 0
@@ -525,11 +542,47 @@ class BackgroundRadar:
 
     # ── Source 1: cron_health (deterministic, 0 tokens) ───────────────────
 
-    def _scan_cron_health(self, jobs: list[dict[str, Any]]) -> list[CandidateProposal]:
+    def _scan_cron_health(
+        self,
+        jobs: list[dict[str, Any]],
+        *,
+        home: Optional[Path] = None,
+        now_dt: Optional[datetime] = None,
+        stale_grace_hours: float = 2.0,
+        stale_ticker_minutes: int = 30,
+    ) -> list[CandidateProposal]:
         results: list[CandidateProposal] = []
-        for job in jobs:
-            if not job.get("enabled", True):
-                continue
+        now = now_dt or self._now_provider()
+        tz = now.tzinfo or timezone.utc
+        enabled_jobs = [j for j in jobs if j.get("enabled", True)]
+
+        # Dead-man check on Hermes cron ticker heartbeat (only when enabled jobs exist)
+        if home is not None and enabled_jobs and stale_ticker_minutes > 0:
+            cron_dir = home / "cron"
+            ticker_file = next(
+                (p for p in (cron_dir / "ticker_last_success", cron_dir / "ticker_heartbeat") if p.is_file()),
+                None,
+            )
+            if ticker_file is not None:
+                try:
+                    age_min = (now.timestamp() - ticker_file.stat().st_mtime) / 60.0
+                except OSError:
+                    age_min = 0.0
+                if age_min >= stale_ticker_minutes:
+                    fp = fingerprint_text(f"cron_health:stale_ticker:{now.date().isoformat()}", strip_numbers=False)
+                    results.append(CandidateProposal(
+                        fingerprint=fp,
+                        source="cron_health",
+                        title="Cron-Scheduler hängt (kein Heartbeat)",
+                        reason=(
+                            f"`cron/{ticker_file.name}` wurde seit {int(round(age_min))} Min. nicht mehr "
+                            "aktualisiert — geplante Jobs laufen möglicherweise nicht."
+                        ),
+                        suggested_action="Prüfe `hermes gateway status` oder die Cron-Logs auf einen hängenden Scheduler.",
+                        match_text="cron scheduler ticker heartbeat stale deadman",
+                    ))
+
+        for job in enabled_jobs:
             job_id = str(job.get("id") or "").strip()
             name = str(job.get("name") or job_id or "unnamed").strip()
             if not job_id:
@@ -537,7 +590,8 @@ class BackgroundRadar:
 
             streak = int(job.get("failure_streak") or 0)
             last_err = str(job.get("last_delivery_error") or job.get("last_error") or "").strip()
-            if streak >= 2 or job.get("last_delivery_error"):
+            already_failing = streak >= 2 or bool(job.get("last_delivery_error"))
+            if already_failing:
                 err_snippet = format_preview_snippet(last_err, max_len=90) or "unbekannter Fehler"
                 fp = fingerprint_text(f"cron_health:fail:{job_id}:{streak >= 2}:{bool(job.get('last_delivery_error'))}", strip_numbers=False)
                 results.append(CandidateProposal(
@@ -549,9 +603,40 @@ class BackgroundRadar:
                     match_text=f"cron health failure {name} {job_id}",
                 ))
 
+            # Stale scheduled job check (silent exit-0 / stuck fire-claim / missed next_run_at)
+            state_str = str(job.get("state") or "scheduled").strip().lower()
+            sched = job.get("schedule") if isinstance(job.get("schedule"), Mapping) else {}
+            if not already_failing and state_str in {"scheduled", ""}:
+                next_run_dt = _parse_iso_datetime(job.get("next_run_at"), default_tz=tz)
+                if next_run_dt is not None:
+                    expected_period_s = 0.0
+                    if str(sched.get("kind") or "").lower() == "interval":
+                        mins = sched.get("minutes")
+                        if isinstance(mins, (int, float)) and mins > 0:
+                            expected_period_s = float(mins) * 60.0
+                    overdue_threshold_s = max(float(stale_grace_hours) * 3600.0, expected_period_s * 3.0)
+                    overdue_s = (now - next_run_dt).total_seconds()
+                    if overdue_s >= overdue_threshold_s:
+                        overdue_h = overdue_s / 3600.0
+                        when_s = next_run_dt.astimezone(tz).strftime("%d.%m. %H:%M")
+                        fp = fingerprint_text(
+                            f"cron_health:stale:{job_id}:{next_run_dt.date().isoformat()}",
+                            strip_numbers=False,
+                        )
+                        results.append(CandidateProposal(
+                            fingerprint=fp,
+                            source="cron_health",
+                            title=f"Überfälliger Cronjob: {name}",
+                            reason=(
+                                f"Job `{job_id}` war laut `next_run_at` am {when_s} fällig "
+                                f"(überfällig seit {overdue_h:.1f} h) — evtl. stiller Abbruch oder hängender Claim."
+                            ),
+                            suggested_action=f"Prüfe `hermes cron runs {job_id}` oder starte den Job neu.",
+                            match_text=f"stale overdue cronjob {name} {job_id}",
+                        ))
+
             no_agent = bool(job.get("no_agent"))
             has_monitor = bool(job.get("monitor_script") or job.get("monitor_url"))
-            sched = job.get("schedule") if isinstance(job.get("schedule"), Mapping) else {}
             if not no_agent and not has_monitor and str(sched.get("kind") or "").lower() == "interval":
                 minutes = sched.get("minutes")
                 if isinstance(minutes, (int, float)) and 0 < minutes <= 60:
@@ -577,6 +662,78 @@ class BackgroundRadar:
                     match_text=f"deliver all channels {name} {job_id}",
                 ))
         return results
+
+    # ── Source 5: Multi-profile read-only escalation funnel ───────────────
+
+    def resolve_peer_ledger_path(self, peer: str, *, home: Optional[Path] = None) -> Optional[Path]:
+        """Resolve a peer profile's isolated ``ledger.db`` strictly read-only."""
+        name = (peer or "").strip()
+        if not name or ".." in name:
+            return None
+        base_home = (home or self._hermes_home_provider()).expanduser()
+
+        candidates: list[Path] = []
+        raw_path = Path(name).expanduser()
+        if raw_path.is_absolute():
+            candidates.append(raw_path / "plugin-data" / "hermes-proactive" / "ledger.db")
+            if raw_path.name == "ledger.db":
+                candidates.append(raw_path)
+        else:
+            # 1. Default profile -> <home>/profiles/<peer>/...
+            candidates.append(base_home / "profiles" / name / "plugin-data" / "hermes-proactive" / "ledger.db")
+            # 2. Named profile (<root>/profiles/<me>) -> sibling <root>/profiles/<peer>/...
+            if base_home.parent.name == "profiles":
+                if name == "default":
+                    candidates.append(base_home.parent.parent / "plugin-data" / "hermes-proactive" / "ledger.db")
+                else:
+                    candidates.append(base_home.parent / name / "plugin-data" / "hermes-proactive" / "ledger.db")
+
+        own_ledger = (base_home / "plugin-data" / "hermes-proactive" / "ledger.db").resolve()
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    if cand.resolve() == own_ledger:
+                        continue
+                except OSError:
+                    pass
+                return cand
+        return None
+
+    def _scan_peer_profiles(
+        self,
+        *,
+        home: Path,
+        peers: tuple[str, ...],
+    ) -> tuple[list[CandidateProposal], list[str]]:
+        results: list[CandidateProposal] = []
+        errors: list[str] = []
+        for peer in peers:
+            label = Path(peer).name if Path(peer).is_absolute() else peer
+            db_path = self.resolve_peer_ledger_path(peer, home=home)
+            if db_path is None:
+                errors.append(f"peer_profiles: Profil `{label}` hat noch keine Proactive-Inbox (`ledger.db`).")
+                continue
+            rows, err = _read_peer_open_proposals_ro(db_path)
+            if err:
+                errors.append(f"peer_profiles({label}): {err}")
+                continue
+            for row in rows:
+                orig_title = str(row.get("title") or "").strip()
+                orig_reason = str(row.get("reason") or "").strip()
+                orig_fp = str(row.get("fingerprint") or "").strip() or fingerprint_text(orig_title, strip_numbers=True)
+                orig_src = str(row.get("source") or "radar").strip()
+                orig_action = str(row.get("suggested_action") or "Im Profil prüfen.").strip()
+                if not orig_title:
+                    continue
+                results.append(CandidateProposal(
+                    fingerprint=f"peer:{label}:{orig_fp}",
+                    source=f"peer:{label}",
+                    title=f"[{label}] {orig_title}",
+                    reason=f"Aus Profil `{label}` ({orig_src}): {orig_reason}",
+                    suggested_action=orig_action,
+                    match_text=f"{label} {orig_title} {orig_reason}",
+                ))
+        return results, errors
 
     # ── Source 2: recent_sessions (read-only SQLite ?mode=ro, 0 tokens) ──
 
@@ -1065,3 +1222,28 @@ def _default_hermes_home() -> Path:
         return Path(get_hermes_home())
     except Exception:
         return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
+
+
+def _read_peer_open_proposals_ro(db_path: Path, *, limit: int = 20) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Read open proposals from a peer profile's ``ledger.db`` strictly read-only."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error as exc:
+        return [], str(exc)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, fingerprint, source, title, reason, suggested_action, created_at
+            FROM proposals
+            WHERE state = 'open'
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 50)),),
+        ).fetchall()
+        return [dict(r) for r in rows], None
+    except sqlite3.Error as exc:
+        return [], str(exc)
+    finally:
+        conn.close()

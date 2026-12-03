@@ -1003,11 +1003,18 @@ _PROPOSAL_PREFIXES = (
     "aufgabe überfällig:",
     "aufgabe bald fällig:",
     "aufgaben-konflikt:",
+    "überfälliger cronjob:",
+    "fehlgeschlagener cronjob:",
 )
 
 
 def _strip_proposal_prefix(title: str) -> str:
     text = (title or "").strip()
+    # Strip optional peer-profile tag like "[jarvis] ..." before stripping topic prefix.
+    if text.startswith("[") and "]" in text[:32]:
+        after = text.split("]", 1)[1].strip()
+        if after:
+            text = after
     low = text.lower()
     for prefix in _PROPOSAL_PREFIXES:
         if low.startswith(prefix):

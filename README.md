@@ -10,7 +10,7 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
 * Keine externen Python-Abhängigkeiten (reine Python-Standardbibliothek), besteht `hermes plugins validate` mit `security scan — safe` und `no core override`.
 * Startet nach Installation standardmäßig im **`shadow`-Modus** (rein beobachtend, null Eingriffe).
 
-## Module (`v0.4.8`)
+## Module (`v0.5.0`)
 
 1. **Gesprächs-Proaktivität (`conversation_guard`)**
    * Injiziert im aktiven Modus (`suggest`/`full`) auf interaktiven Surfaces (nie auf `api_server` oder Cron) eine kompakte Proaktivitäts- & **Kalender-zuerst-Regel**: feste Termine zuerst in den Kalender, Aufgaben/Notizen in Vault/Family Brain, zeitversetzte Erinnerungen/Watcher als Cronjob.
@@ -20,10 +20,11 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
 2. **Read-Only Background Scanner + Telegram- & App-Zustellung (`background_radar`)** *(Opt-in, Default AUS)*
    * Läuft über Hermes' nativen Idle-Task-Scheduler (`ctx.register_idle_task`) – kein Eintrag in `cron/jobs.json`.
    * Streng **read-only** über 4 eingebaute Quellen + Companion-Event-Bus:
-     * `cron_health`: fehlgeschlagene Jobs, ungated Agent-Watcher, `deliver: all`.
+     * `cron_health`: fehlgeschlagene Jobs (`failure_streak`), überfällige/stille aktive Jobs (`next_run_at`), hängender Cron-Ticker (`ticker_last_success` Dead-Man-Check), ungated Agent-Watcher, `deliver: all`.
      * `recent_sessions`: SQLite `?mode=ro` auf `state.db`, erkennt offene Zusagen ohne passenden Job (optional mit `/proact car on` auch aus `api_server`/CarPlay-Sessions, während CarPlay selbst 100 % passiv bleibt).
      * `markdown_tasks`: liest Markdown-/Obsidian-/Family-Brain-Vaults (*read-only*, Auto-Discovery für `family-brain/config.json`) und erkennt überfällige Aufgaben, anstehende Termine ohne Erinnerung sowie Konflikte.
      * `mcp_sources` *(optional)*: nur explizit freigegebene Read-Only-MCP-Tools.
+     * **Multi-Profil-Eskalations-Trichter (`/proact funnel add <profil>`):** Liest optional offene Funde aus anderen Hermes-Profilen (z. B. `jarvis`, `vision`) streng **read-only** (`?mode=ro`) in eine zentrale Triage-Inbox zusammen — ohne jemals in fremde Profile zu schreiben.
      * **Companion Event-Bus (`hermes-proactive-comms:finding`):** Nimmt Funde von [`hermes-proactive-comms`](https://github.com/Cesarus85/hermes-proactive-comms) (E-Mail & Kalender) entgegen und leitet sie durch dieselbe Anti-Noise-, Decline- und Zustell-Pipeline.
    * **Zustellung (`/proact notify`):**
      * **Messaging / Telegram (`auto` / `telegram` / `both`):** Proaktiver Push außerhalb der Ruhezeiten (Default `max_pushes_per_day: 5`, erfordert `plugins.entries.hermes-proactive.allow_gateway_injection: true` + konfigurierten Home-Channel wie `TELEGRAM_HOME_CHANNEL`).
@@ -33,8 +34,8 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
    * **Per-Target Tagesbudget + Quiet Hours + Held-Digest:** Atomares SQLite-Ledger (`BEGIN IMMEDIATE`) pro Ziel; Überlauf und Nacht-Meldungen (`22:00-07:30`) werden geparkt und an die nächste reguläre Nachricht angehängt.
    * **Fail-Open-Bypass:** `[CRON_FAILURE]`, beobachtete Tool-Fehler und explizite One-Shot-Jobs werden niemals unterdrückt.
 4. **Steuerung & Rollback (`commands`)**
-   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|dismiss|decline <id>] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|desktop <on|off>> | car <on|off> | declines | repeats | budget | audit | doctor`
-   * Im Terminal: `hermes proactive status | mode | inbox | scan | radar | notify | car | doctor | audit | teardown --purge`
+   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|dismiss|decline <id>] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|desktop <on|off>> | car <on|off> | funnel <list|add|remove|clear> | declines | repeats | budget | audit | doctor`
+   * Im Terminal: `hermes proactive status | mode | inbox | scan | radar | notify | car | funnel | doctor | audit | teardown --purge`
 
 ## Ein-Befehl-Installation (auf jeder Hermes-Installation)
 

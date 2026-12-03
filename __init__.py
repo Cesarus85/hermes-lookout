@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.4.8"
+__version__ = "0.5.0"
 
 
 def register(ctx: Any) -> None:
@@ -45,6 +45,9 @@ def register(ctx: Any) -> None:
 
     def _set_car_scan(enabled: bool) -> None:
         ctx.set_config("background_radar.scan_api_sessions", bool(enabled))
+
+    def _set_aggregate_profiles(profiles: list[str]) -> None:
+        ctx.set_config("background_radar.aggregate_profiles", list(profiles))
 
     def _gateway_injection_allowed() -> bool:
         try:
@@ -134,6 +137,7 @@ def register(ctx: Any) -> None:
         set_notify_channel=_set_notify_channel,
         set_desktop_nudge=_set_desktop_nudge,
         set_car_scan=_set_car_scan,
+        set_aggregate_profiles=_set_aggregate_profiles,
         gateway_injection_allowed=_gateway_injection_allowed,
     )
 

@@ -135,6 +135,9 @@ class BackgroundRadarConfig:
     notify_platform: str = ""
     notify_chat_id: str = ""
     notify_user_id: str = ""
+    stale_job_grace_hours: float = 2.0
+    stale_ticker_minutes: int = 30
+    aggregate_profiles: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -243,6 +246,9 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
     allowlist = tuple(str(s).strip() for s in (br.get("mcp_allowlist") or ()) if str(s).strip())
     raw_nchan = str(br.get("notify_channel") or "auto").strip().lower()
     notify_channel = raw_nchan if raw_nchan in VALID_NOTIFY_CHANNELS else "auto"
+    agg_profiles = tuple(
+        str(p).strip() for p in (br.get("aggregate_profiles") or ()) if str(p).strip()
+    )
     radar = BackgroundRadarConfig(
         enabled=_as_bool(br.get("enabled"), False),
         interval_hours=_as_float(br.get("interval_hours"), 12.0, minimum=1.0, maximum=168.0),
@@ -263,6 +269,9 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         notify_platform=str(br.get("notify_platform") or "").strip().lower(),
         notify_chat_id=str(br.get("notify_chat_id") or "").strip(),
         notify_user_id=str(br.get("notify_user_id") or "").strip(),
+        stale_job_grace_hours=_as_float(br.get("stale_job_grace_hours"), 2.0, minimum=0.25, maximum=168.0),
+        stale_ticker_minutes=_as_int(br.get("stale_ticker_minutes"), 30, minimum=5, maximum=1440),
+        aggregate_profiles=agg_profiles,
     )
 
     shadow_log_limit = _as_int(data.get("shadow_log_limit"), 500, minimum=50, maximum=10_000)

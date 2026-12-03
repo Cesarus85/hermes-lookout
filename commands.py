@@ -32,6 +32,7 @@ class ProactiveController:
         set_notify_channel: Optional[Callable[[str], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
         set_car_scan: Optional[Callable[[bool], None]] = None,
+        set_aggregate_profiles: Optional[Callable[[list[str]], None]] = None,
         gateway_injection_allowed: Optional[Callable[[], bool]] = None,
         native_cards_detector: Callable[[], bool] = detect_native_schedule_cards,
     ) -> None:
@@ -46,6 +47,7 @@ class ProactiveController:
         self._set_notify_channel = set_notify_channel
         self._set_desktop_nudge = set_desktop_nudge
         self._set_car_scan = set_car_scan
+        self._set_aggregate_profiles = set_aggregate_profiles
         self._gateway_injection_allowed = gateway_injection_allowed or (lambda: False)
         self._native_cards_detector = native_cards_detector
 
@@ -89,6 +91,9 @@ class ProactiveController:
 
         if sub == "car":
             return self._handle_car_toggle(tokens[1:])
+
+        if sub == "funnel":
+            return self._handle_funnel(tokens[1:])
 
         if sub in {"shadow-log", "audit"}:
             limit = 15
@@ -206,6 +211,54 @@ class ProactiveController:
             f"Read-Only Radar-Scan für Auto/API-Sessions (`ares-car`) ist jetzt **`{'an' if enabled else 'aus'}`** "
             "(CarPlay selbst bleibt weiter komplett unberührt)."
         )
+
+    def _handle_funnel(self, args: list[str]) -> str:
+        cfg = self._get_config().background_radar
+        current = list(cfg.aggregate_profiles)
+        if not args or args[0].lower() == "list":
+            if not current:
+                return (
+                    "Kein Multi-Profil-Trichter aktiv (es wird nur dieses Profil gescannt).\n"
+                    "Nutzung: `/proact funnel add <profil>` | `remove <profil>` | `clear` "
+                    "(z. B. `/proact funnel add jarvis` — streng read-only, keine Schreibzugriffe auf andere Profile)."
+                )
+            lines = [f"**Multi-Profil-Trichter (read-only → Profil `{self._profile_name_provider()}`):**"]
+            for peer in current:
+                found = self._radar.resolve_peer_ledger_path(peer) if self._radar else None
+                status = "verbunden (`ledger.db` gefunden)" if found else "noch keine `ledger.db` vorhanden"
+                lines.append(f"- `{peer}` — {status}")
+            return "\n".join(lines)
+
+        action = args[0].lower()
+        if self._set_aggregate_profiles is None:
+            return "Multi-Profil-Trichter-Konfiguration ist in dieser Laufzeit nicht verfügbar."
+
+        if action == "clear":
+            self._set_aggregate_profiles([])
+            return "Multi-Profil-Trichter geleert (nur noch dieses Profil wird gescannt)."
+
+        if action == "add" and len(args) >= 2:
+            peer = args[1].strip()
+            if not peer or ".." in peer or peer == self._profile_name_provider():
+                return f"Ungültiger Profilname `{peer}` (darf nicht `..` enthalten oder dieses eigene Profil sein)."
+            if peer not in current:
+                current.append(peer)
+                self._set_aggregate_profiles(current)
+            return (
+                f"Profil **`{peer}`** zum Read-Only-Trichter hinzugefügt "
+                f"(aktiv: `{', '.join(current)}`). Tipp: Auf `{peer}` einfach `notify` aus lassen, "
+                f"dann meldet zentral nur `{self._profile_name_provider()}`."
+            )
+
+        if action == "remove" and len(args) >= 2:
+            peer = args[1].strip()
+            if peer not in current:
+                return f"Profil `{peer}` war nicht im Trichter."
+            updated = [p for p in current if p != peer]
+            self._set_aggregate_profiles(updated)
+            return f"Profil **`{peer}`** aus dem Trichter entfernt."
+
+        return "Nutzung: `/proact funnel [list | add <profil> | remove <profil> | clear]`"
 
     def _handle_notify(self, args: list[str]) -> str:
         cfg = self._get_config().background_radar
@@ -334,6 +387,11 @@ class ProactiveController:
         stats = self._store.summary_stats(local_day_start_timestamp())
         qh = cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else "aus"
         radar_sources = ", ".join(cfg.background_radar.sources) or "-"
+        funnel_part = (
+            f", Trichter=[{', '.join(cfg.background_radar.aggregate_profiles)}]"
+            if cfg.background_radar.aggregate_profiles
+            else ""
+        )
         return "\n".join([
             f"**hermes-proactive** (Profil `{self._profile_name_provider()}`)",
             f"- Modus: `{cfg.mode}`",
@@ -343,7 +401,7 @@ class ProactiveController:
             f"- Delivery-Gate (Agent-Cron): `{'an' if cfg.delivery_gate.enabled else 'aus'}` "
             f"(Cap={cfg.delivery_gate.daily_cap_per_target}/Tag, Quiet={qh}, Repeat={cfg.delivery_gate.repeat_threshold}×)",
             f"- Background-Radar (read-only): `{'an' if cfg.background_radar.enabled else 'aus'}` "
-            f"(Quellen={radar_sources}, Auto/API={'an' if cfg.background_radar.scan_api_sessions else 'aus'}, "
+            f"(Quellen={radar_sources}{funnel_part}, Auto/API={'an' if cfg.background_radar.scan_api_sessions else 'aus'}, "
             f"Intervall={cfg.background_radar.interval_hours}h, "
             f"Aktiv-Push={'an' if cfg.background_radar.notify_via_gateway else 'aus'}/{cfg.background_radar.notify_channel}, "
             f"Desktop-Hinweis={'an' if cfg.background_radar.desktop_nudge_on_chat else 'aus'})",
@@ -440,6 +498,7 @@ class ProactiveController:
             "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
             "- `/proact notify <on|off|test|channel|desktop>` — aktives Anstupsen (Telegram & Desktop-App)",
             "- `/proact car <on|off>` — Auto/API-Sessions (`ares-car`) lesend im Radar mitscannen",
+            "- `/proact funnel [list|add <profil>|remove <profil>|clear]` — Multi-Profil-Trichter (read-only)",
             "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
             "- `/proact repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
             "- `/proact budget [reset]` — Tagesbudget & zurückgestellte Updates",
@@ -461,6 +520,8 @@ class ProactiveController:
         p_notify.add_argument("args", nargs="+")
         p_car = sub.add_parser("car", help="Toggle read-only radar scanning of Auto/API (ares-car) sessions (on | off)")
         p_car.add_argument("state", choices=["on", "off"])
+        p_funnel = sub.add_parser("funnel", help="Manage read-only multi-profile triage funnel (list | add | remove | clear)")
+        p_funnel.add_argument("args", nargs="*")
         p_audit = sub.add_parser("audit", help="Show recent shadow/audit log entries")
         p_audit.add_argument("--limit", type=int, default=20, help="Number of entries to show")
         p_mode = sub.add_parser("mode", help="Switch operating mode (off | shadow | suggest | full)")
@@ -494,6 +555,9 @@ class ProactiveController:
             return 0
         if cmd == "car":
             print(self._handle_car_toggle([str(args.state)]))
+            return 0
+        if cmd == "funnel":
+            print(self._handle_funnel([str(a) for a in getattr(args, "args", [])]))
             return 0
         if cmd == "audit":
             print(self.format_audit(limit=int(getattr(args, "limit", 20))))

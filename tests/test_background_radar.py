@@ -4,7 +4,7 @@ and length-invariant decline matching.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -667,6 +667,106 @@ class TestBackgroundRadar(unittest.TestCase):
                 allow_push=False,
             )
         )
+
+    def test_v050_cron_health_stale_job_and_deadman_ticker(self):
+        cron_dir = self.home / "cron"
+        cron_dir.mkdir(exist_ok=True)
+        # Overdue active job (5h past next_run_at), healthy job, paused job
+        overdue_ts = (self.now - timedelta(hours=5)).isoformat()
+        future_ts = (self.now + timedelta(hours=2)).isoformat()
+        (cron_dir / "jobs.json").write_text(
+            json.dumps({
+                "jobs": [
+                    {
+                        "id": "stale-1",
+                        "name": "Morning Digest",
+                        "enabled": True,
+                        "state": "scheduled",
+                        "schedule": {"kind": "cron", "expr": "0 7 * * *"},
+                        "next_run_at": overdue_ts,
+                        "failure_streak": 0,
+                    },
+                    {
+                        "id": "healthy-1",
+                        "name": "Future Backup",
+                        "enabled": True,
+                        "state": "scheduled",
+                        "schedule": {"kind": "cron", "expr": "0 14 * * *"},
+                        "next_run_at": future_ts,
+                        "failure_streak": 0,
+                    },
+                    {
+                        "id": "paused-1",
+                        "name": "Paused Old Job",
+                        "enabled": False,
+                        "state": "paused",
+                        "next_run_at": overdue_ts,
+                        "failure_streak": 0,
+                    },
+                ]
+            }),
+            encoding="utf-8",
+        )
+        # Seed stale ticker_last_success (mtime 90 minutes before self.now)
+        ticker = cron_dir / "ticker_last_success"
+        ticker.write_text("ok\n", encoding="utf-8")
+        stale_mtime = int((self.now - timedelta(minutes=90)).timestamp())
+        os.utime(ticker, (stale_mtime, stale_mtime))
+
+        self.cfg_dict["background_radar"]["sources"] = ["cron_health"]
+        report = self.radar.run_scan(force=True)
+        titles = [it["title"] for it in self.store.list_proposals(state="open")]
+
+        self.assertTrue(any("Überfälliger Cronjob: Morning Digest" in t for t in titles), titles)
+        self.assertTrue(any("Cron-Scheduler hängt" in t for t in titles), titles)
+        self.assertFalse(any("Future Backup" in t for t in titles), titles)
+        self.assertFalse(any("Paused Old Job" in t for t in titles), titles)
+        self.assertEqual(len(report.created_ids), 2)
+
+    def test_v050_multi_profile_readonly_escalation_funnel(self):
+        import hashlib
+
+        # Create a sibling peer profile 'jarvis' with its own isolated ledger.db
+        peer_dir = self.home / "profiles" / "jarvis" / "plugin-data" / "hermes-proactive"
+        peer_store = ProactiveStore(data_dir=peer_dir)
+        peer_store.upsert_proposal(
+            fingerprint="jarvis-fp-1",
+            source="markdown_tasks",
+            title="Aufgabe überfällig: Server Zertifikat erneuern",
+            reason="Fällig seit gestern",
+            suggested_action="Certbot prüfen",
+        )
+        p_dis = peer_store.upsert_proposal(
+            fingerprint="jarvis-fp-2",
+            source="cron_health",
+            title="Schon erledigt",
+            reason="Alt",
+            suggested_action="Nichts",
+        )
+        assert p_dis is not None
+        peer_store.set_proposal_state(p_dis, "dismissed")
+        peer_store.close()
+
+        peer_db_file = peer_dir / "ledger.db"
+        before_hash = hashlib.sha256(peer_db_file.read_bytes()).hexdigest()
+
+        self.cfg_dict["background_radar"]["sources"] = ["cron_health"]
+        self.cfg_dict["background_radar"]["aggregate_profiles"] = ["jarvis"]
+
+        report1 = self.radar.run_scan(force=True)
+        self.assertIn("peer_profiles", report1.scanned_sources)
+        open_items = self.store.list_proposals(state="open")
+        peer_items = [it for it in open_items if it["source"] == "peer:jarvis"]
+        self.assertEqual(len(peer_items), 1)
+        self.assertIn("[jarvis]", peer_items[0]["title"])
+        self.assertIn("Server Zertifikat erneuern", peer_items[0]["title"])
+        # Second scan deduplicates cleanly!
+        report2 = self.radar.run_scan(force=True)
+        self.assertEqual(len(report2.created_ids), 0)
+        self.assertGreaterEqual(report2.skipped_duplicates, 1)
+        # Strict Zero-Residue: peer profile's ledger.db was NEVER modified!
+        after_hash = hashlib.sha256(peer_db_file.read_bytes()).hexdigest()
+        self.assertEqual(before_hash, after_hash)
 
 
 if __name__ == "__main__":
