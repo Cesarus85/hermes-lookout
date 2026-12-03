@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 
 def register(ctx: Any) -> None:
@@ -234,11 +234,17 @@ def register(ctx: Any) -> None:
             first_run="defer",
         )
 
-    # 4b. Subscribe to companion plugin findings (e.g. hermes-proactive-comms mail/calendar)
+    # 4b. Subscribe to companion plugin findings (e.g. hermes-proactive-comms mail/calendar).
+    # Note: Hermes's plugin event bus invokes subscribers via ``callback(**payload)``
+    # (hermes_cli/plugins_dispatch.py), so we accept both unpacked kwargs and nested dicts.
     if hasattr(ctx, "subscribe"):
         def _on_external_finding(*args: Any, **kwargs: Any) -> None:
-            payload = kwargs.get("payload")
-            if payload is None:
+            payload: Optional[dict[str, Any]] = None
+            if isinstance(kwargs.get("payload"), dict):
+                payload = kwargs["payload"]
+            elif kwargs and ("title" in kwargs or "fingerprint" in kwargs):
+                payload = dict(kwargs)
+            else:
                 for arg in reversed(args):
                     if isinstance(arg, dict):
                         payload = arg

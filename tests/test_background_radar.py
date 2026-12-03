@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -491,6 +492,51 @@ class TestBackgroundRadar(unittest.TestCase):
                 allow_push=False,
             )
         )
+
+    def test_v042_event_bus_unpacked_kwargs_subscription(self):
+        """Regression test matching Hermes plugins_dispatch._deliver_event: callback(**payload)."""
+        subs: dict[str, list] = {}
+        orig_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(self.home)
+        try:
+            class _FakeCtx:
+                profile_name = "ares"
+                def get_config(self, key, default=None):
+                    return {"mode": "suggest", "background_radar": {"enabled": True, "notify_via_gateway": False}}.get(key, default)
+                def set_config(self, *_a): pass
+                def register_system_prompt_section(self, *_a, **_kw): pass
+                def register_hook(self, *_a, **_kw): pass
+                def register_command(self, *_a, **_kw): pass
+                def register_cli_command(self, *_a, **_kw): pass
+                def register_idle_task(self, *_a, **_kw): pass
+                def subscribe(self, event, cb):
+                    subs.setdefault(event, []).append(cb)
+                def on_unload(self, cb):
+                    self._unload = cb
+
+            ctx = _FakeCtx()
+            pkg.register(ctx)
+            self.assertIn("hermes-proactive-comms:finding", subs)
+            cb = subs["hermes-proactive-comms:finding"][0]
+            # Exact Hermes dispatch signature: callback(**payload)
+            cb(
+                fingerprint="mail-zahnarzt-1",
+                source="mail",
+                title="Wichtige Mail: Termin Zahnarzt",
+                reason="Ungelesene Mail von Stefan Maier",
+                suggested_action="Im Chat prüfen.",
+                match_text="unread mail zahnarzt",
+            )
+            store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+            items = store.list_proposals(state="open")
+            self.assertTrue(any("Termin Zahnarzt" in it["title"] for it in items))
+            store.close()
+            ctx._unload()
+        finally:
+            if orig_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = orig_home
 
 
 if __name__ == "__main__":
