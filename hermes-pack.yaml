@@ -8,4 +8,4 @@ description: >-
   (Start im non-intrusiven Shadow-Mode, Zero-Residue-Teardown).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
-    ref: "947c6e6d88cc5d1e359cfaf8fabbed576a42d65f"
+    ref: "9cdce83dd4b0942a7002893b1fccdcdaaddaf0e3"
