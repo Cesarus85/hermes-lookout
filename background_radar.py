@@ -259,6 +259,78 @@ class BackgroundRadar:
         pushed = f", pushed {report.pushed_count}" if report.pushed_count else ""
         return f"{len(report.created_ids)} new proposal(s){pushed}"
 
+    def ingest_external_finding(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        allow_push: bool = True,
+    ) -> Optional[int]:
+        """Ingest a read-only finding emitted by a companion plugin (e.g. ``hermes-proactive-comms``).
+
+        Runs through the exact same decline filter, semantic dedup, inbox storage,
+        and quiet-hours/cap-bounded delivery path as built-in radar sources.
+        """
+        cfg = self._get_config()
+        if cfg.is_off or not isinstance(payload, Mapping):
+            return None
+        title = str(payload.get("title") or "").strip()
+        reason = str(payload.get("reason") or "").strip()
+        if not title or not reason:
+            return None
+
+        source = str(payload.get("source") or "external").strip()[:64]
+        suggested_action = str(payload.get("suggested_action") or "Im Chat prüfen oder ablehnen.").strip()
+        match_text = str(payload.get("match_text") or f"{title} {reason}").strip()
+        fp = str(payload.get("fingerprint") or "").strip() or fingerprint_text(
+            f"ext:{source}:{title}:{reason}", strip_numbers=True
+        )
+
+        now_dt = self._now_provider()
+        now_ts = int(now_dt.timestamp())
+
+        declined = self._store.find_matching_decline(
+            fingerprint=fp,
+            prompt_text=match_text,
+            summary_text=title,
+            target_key="*",
+            similarity_threshold=cfg.conversation_guard.similarity_threshold,
+            now_ts=now_ts,
+        )
+        if declined is not None:
+            return None
+
+        if self._store.has_similar_proposal(
+            title=title,
+            reason=reason,
+            similarity_threshold=min(0.72, cfg.conversation_guard.similarity_threshold),
+        ):
+            return None
+
+        prop_id = self._store.upsert_proposal(
+            fingerprint=fp,
+            source=source,
+            title=title,
+            reason=reason,
+            suggested_action=suggested_action,
+            now_ts=now_ts,
+        )
+        if prop_id is None:
+            return None
+
+        if cfg.is_shadow:
+            self._store.log_shadow_event(
+                kind="external_finding_shadow",
+                summary=f"[{source}] #{prop_id}: {title}",
+                detail={"reason": reason},
+                limit=cfg.shadow_log_limit,
+                now_ts=now_ts,
+            )
+            return prop_id
+
+        if allow_push:
+            self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+        return prop_id
+
     def send_test_notification(self) -> tuple[bool, str]:
         """Send one controlled test proactive brief to the resolved home channel."""
         cfg = self._get_config()

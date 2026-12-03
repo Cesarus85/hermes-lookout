@@ -458,6 +458,40 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(len(injected_sessions), 1)
         self.assertEqual(injected_sessions[0][0], "local-live-42")
 
+    def test_v041_external_finding_ingestion_respects_declines_and_dedup(self):
+        payload = {
+            "fingerprint": "ext-mail-1",
+            "source": "mail",
+            "title": "Ungelesene Mail: Rechnung #90421 fällig",
+            "reason": "Ungelesene Mail von buchhaltung@example.org",
+            "suggested_action": "Prüfen oder Erinnerung anlegen.",
+            "match_text": "rechnung buchhaltung fällig #90421",
+        }
+        pid = self.radar.ingest_external_finding(payload, allow_push=False)
+        self.assertIsNotNone(pid)
+        # Duplicate skipped
+        self.assertIsNone(self.radar.ingest_external_finding(payload, allow_push=False))
+        # Declined external finding skipped
+        self.store.record_decline(
+            fingerprint="ext-cal-declined",
+            target_key="*",
+            schedule_norm="",
+            prompt_norm="termin konflikt zahnarzt steuerberater",
+            summary="Termin-Konflikt: Zahnarzt & Steuerberater",
+        )
+        self.assertIsNone(
+            self.radar.ingest_external_finding(
+                {
+                    "fingerprint": "ext-cal-declined",
+                    "source": "calendar",
+                    "title": "Termin-Konflikt: Zahnarzt & Steuerberater",
+                    "reason": "Beide um 14:00",
+                    "suggested_action": "Verschieben?",
+                },
+                allow_push=False,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

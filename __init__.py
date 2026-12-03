@@ -18,7 +18,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 
 def register(ctx: Any) -> None:
@@ -233,6 +233,23 @@ def register(ctx: Any) -> None:
             min_idle_hours=max(0.25, float(init_cfg.min_idle_hours)),
             first_run="defer",
         )
+
+    # 4b. Subscribe to companion plugin findings (e.g. hermes-proactive-comms mail/calendar)
+    if hasattr(ctx, "subscribe"):
+        def _on_external_finding(*args: Any, **kwargs: Any) -> None:
+            payload = kwargs.get("payload")
+            if payload is None:
+                for arg in reversed(args):
+                    if isinstance(arg, dict):
+                        payload = arg
+                        break
+            if isinstance(payload, dict):
+                try:
+                    radar.ingest_external_finding(payload, allow_push=True)
+                except Exception:
+                    pass
+
+        ctx.subscribe("hermes-proactive-comms:finding", _on_external_finding)
 
     # 5. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
