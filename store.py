@@ -740,21 +740,36 @@ class ProactiveStore:
         *,
         title: str,
         reason: str,
+        source: str = "",
         similarity_threshold: float = 0.72,
     ) -> bool:
-        """Return True if an existing proposal (any state) is semantically a near-duplicate."""
-        cand_text = f"{title} {reason}".strip()
+        """Return True if an existing proposal (any state) is semantically a near-duplicate.
+
+        Strips boilerplate prefixes (e.g. ``Wichtige Mail:``) before comparison and avoids
+        comparing generic mail/calendar boilerplate reasons (same sender + backend) so two
+        distinct mails from the same sender (e.g. ``Termin Zahnarzt`` vs ``Termin Autohaus``)
+        are never falsely collapsed as duplicates.
+        """
+        cand_core = _strip_proposal_prefix(title)
+        structured_src = (source or "").strip().lower() in {"mail", "calendar", "mail_calendar"}
+        cand_text = cand_core if structured_src else f"{cand_core} {reason}".strip()
         with self._lock:
             conn = self._connect()
             rows = conn.execute(
-                "SELECT title, reason FROM proposals ORDER BY created_at DESC LIMIT 200"
+                "SELECT source, title, reason FROM proposals ORDER BY created_at DESC LIMIT 200"
             ).fetchall()
         for row in rows:
-            existing = f"{row['title']} {row['reason']}".strip()
-            if text_similarity(title, str(row["title"])) >= similarity_threshold:
+            ex_core = _strip_proposal_prefix(str(row["title"] or ""))
+            if not cand_core or not ex_core:
+                continue
+            if text_similarity(cand_core, ex_core) >= similarity_threshold:
                 return True
-            if token_overlap_score(cand_text, existing) >= 0.70:
+            if token_overlap_score(cand_core, ex_core) >= 0.80:
                 return True
+            if not structured_src and str(row["source"] or "").strip().lower() not in {"mail", "calendar", "mail_calendar"}:
+                existing = f"{ex_core} {row['reason']}".strip()
+                if token_overlap_score(cand_text, existing) >= 0.75:
+                    return True
         return False
 
     def clear_open_proposals(self) -> int:
@@ -958,3 +973,26 @@ def local_day_start_timestamp(now: Optional[datetime] = None) -> int:
 
 def format_timestamp(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+_PROPOSAL_PREFIXES = (
+    "wichtige mail:",
+    "mail ↔ kalender abgleich:",
+    "wichtiger termin bald:",
+    "termin-überschneidung:",
+    "knapper termin-puffer:",
+    "offener punkt aus chat:",
+    "aufgabe überfällig:",
+    "aufgabe bald fällig:",
+    "aufgaben-konflikt:",
+)
+
+
+def _strip_proposal_prefix(title: str) -> str:
+    text = (title or "").strip()
+    low = text.lower()
+    for prefix in _PROPOSAL_PREFIXES:
+        if low.startswith(prefix):
+            stripped = text[len(prefix):].strip()
+            return stripped or text
+    return text

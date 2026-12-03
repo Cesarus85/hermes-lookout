@@ -302,6 +302,7 @@ class BackgroundRadar:
         if self._store.has_similar_proposal(
             title=title,
             reason=reason,
+            source=source,
             similarity_threshold=min(0.72, cfg.conversation_guard.similarity_threshold),
         ):
             return None
@@ -429,6 +430,7 @@ class BackgroundRadar:
             if self._store.has_similar_proposal(
                 title=cand.title,
                 reason=cand.reason,
+                source=cand.source,
                 similarity_threshold=min(0.72, cfg.conversation_guard.similarity_threshold),
             ):
                 skipped_duplicates += 1

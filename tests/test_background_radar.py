@@ -578,6 +578,41 @@ class TestBackgroundRadar(unittest.TestCase):
         # Already live-pushed to desktop -> no duplicate on-chat nudge!
         self.assertEqual(self.store.list_unshown_desktop_proposals(limit=5), [])
 
+    def test_v044_two_distinct_mails_from_same_sender_not_deduplicated(self):
+        p1 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "mail-zahnarzt",
+                "source": "mail",
+                "title": "Wichtige Mail: Termin Zahnarzt",
+                "reason": "Ungelesene Mail von Stefan Maier <stefan@example.de> (via himalaya, ungelesen belassen).",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        p2 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "mail-autohaus",
+                "source": "mail",
+                "title": "Wichtige Mail: Termin Autohaus",
+                "reason": "Ungelesene Mail von Stefan Maier <stefan@googlemail.com> (via himalaya, ungelesen belassen).",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        p3_dup = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "mail-zahnarzt-2",
+                "source": "mail",
+                "title": "Wichtige Mail: Termin Zahnarzt",
+                "reason": "Ungelesene Mail von Stefan Maier <stefan@example.de> (via himalaya, ungelesen belassen).",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        self.assertIsNotNone(p1)
+        self.assertIsNotNone(p2)
+        self.assertIsNone(p3_dup)
+
 
 if __name__ == "__main__":
     unittest.main()

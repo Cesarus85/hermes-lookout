@@ -131,7 +131,7 @@ class BackgroundRadarConfig:
     notify_via_gateway: bool = False
     notify_channel: str = "auto"      # auto | telegram | desktop | both
     desktop_nudge_on_chat: bool = True
-    max_pushes_per_day: int = 2
+    max_pushes_per_day: int = 5
     notify_platform: str = ""
     notify_chat_id: str = ""
     notify_user_id: str = ""
@@ -259,7 +259,7 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         notify_via_gateway=_as_bool(br.get("notify_via_gateway"), False),
         notify_channel=notify_channel,
         desktop_nudge_on_chat=_as_bool(br.get("desktop_nudge_on_chat"), True),
-        max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 2, minimum=0, maximum=20),
+        max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 5, minimum=0, maximum=20),
         notify_platform=str(br.get("notify_platform") or "").strip().lower(),
         notify_chat_id=str(br.get("notify_chat_id") or "").strip(),
         notify_user_id=str(br.get("notify_user_id") or "").strip(),
