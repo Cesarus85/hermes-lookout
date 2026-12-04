@@ -787,6 +787,55 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIn("unbegrenzt", out0)
         self.assertEqual(saved[-1], 0)
 
+    def test_v052_quiet_hours_deferred_finding_flushes_promptly_after_quiet_hours(self):
+        # Exact reproduction: finding arrives at 05:52 during quiet hours (22:00-07:30)
+        # -> deferred; flush_pending_pushes() at 07:31 delivers immediately without waiting 12h!
+        clock = [datetime(2026, 12, 4, 5, 52, tzinfo=timezone.utc)]
+        self.cfg_dict["background_radar"].update({
+            "notify_via_gateway": True,
+            "notify_channel": "both",
+            "notify_platform": "telegram",
+            "notify_chat_id": "123456",
+        })
+        pushes: list[str] = []
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            inject_origin_provider=lambda text, _origin: (pushes.append(text) or True),
+            now_provider=lambda: clock[0],
+        )
+        pid = radar.ingest_external_finding(
+            {
+                "fingerprint": "mail-picnic-0552",
+                "source": "mail",
+                "title": "Wichtige Mail: Einladung: Picnic - Fr 4. Dez.",
+                "reason": "Ungelesene Mail um 05:52",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=True,
+        )
+        self.assertIsNotNone(pid)
+        # Still quiet hours at 05:52 and 07:25 -> 0 pushes
+        self.assertEqual(len(pushes), 0)
+        clock[0] = datetime(2026, 12, 4, 7, 25, tzinfo=timezone.utc)
+        count_early, note_early = radar.flush_pending_pushes()
+        self.assertEqual(count_early, 0)
+        self.assertIn("quiet hours", note_early)
+
+        # Quiet hours end at 07:30 -> flush at 07:31 pushes immediately!
+        clock[0] = datetime(2026, 12, 4, 7, 31, tzinfo=timezone.utc)
+        count_ok, _note_ok = radar.flush_pending_pushes()
+        self.assertEqual(count_ok, 1)
+        self.assertEqual(len(pushes), 1)
+        self.assertIn("Picnic", pushes[0])
+
+        # Second flush at 07:36 -> 0 pushes (no double delivery)
+        clock[0] = datetime(2026, 12, 4, 7, 36, tzinfo=timezone.utc)
+        count_again, _ = radar.flush_pending_pushes()
+        self.assertEqual(count_again, 0)
+        self.assertEqual(len(pushes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

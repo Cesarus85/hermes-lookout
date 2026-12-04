@@ -9,6 +9,7 @@ Zero-residue contract:
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Optional
 
 from .background_radar import BackgroundRadar
@@ -18,7 +19,31 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
+
+
+def _start_deferred_push_flusher(
+    radar: BackgroundRadar,
+    stop_event: threading.Event,
+    *,
+    interval_seconds: float = 300.0,
+) -> threading.Thread:
+    """Lightweight daemon thread flushing quiet-hours-deferred pushes promptly (0 tokens).
+
+    When a finding arrives during quiet hours (e.g. 05:52), it stays in ``proposals`` with
+    ``notified_at IS NULL``. Instead of waiting up to 12 hours for the next ``radar`` idle
+    tick, this flusher checks every 5 minutes and delivers promptly after quiet hours end.
+    """
+    def _loop() -> None:
+        while not stop_event.wait(max(30.0, float(interval_seconds))):
+            try:
+                radar.flush_pending_pushes()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_loop, name="hermes-proactive-push-flusher", daemon=True)
+    t.start()
+    return t
 
 
 def register(ctx: Any) -> None:
@@ -224,6 +249,7 @@ def register(ctx: Any) -> None:
     )
 
     # 4. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
+    stop_event = threading.Event()
     if hasattr(ctx, "register_idle_task"):
         init_cfg = _get_config().background_radar
         ctx.register_idle_task(
@@ -233,6 +259,7 @@ def register(ctx: Any) -> None:
             min_idle_hours=max(0.25, float(init_cfg.min_idle_hours)),
             first_run="defer",
         )
+        _start_deferred_push_flusher(radar, stop_event, interval_seconds=300.0)
 
     # 4b. Subscribe to companion plugin findings (e.g. hermes-proactive-comms mail/calendar).
     # Note: Hermes's plugin event bus invokes subscribers via ``callback(**payload)``
@@ -259,6 +286,7 @@ def register(ctx: Any) -> None:
 
     # 5. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
+        stop_event.set()
         _clear_all_runtime()
         store.close()
 

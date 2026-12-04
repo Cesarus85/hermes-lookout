@@ -249,6 +249,18 @@ class BackgroundRadar:
         pushed = f", pushed {report.pushed_count}" if report.pushed_count else ""
         return f"{len(report.created_ids)} new proposal(s){pushed}"
 
+    def flush_pending_pushes(self) -> tuple[int, str]:
+        """Deliver open proposals deferred earlier (e.g. during quiet hours) as soon as allowed.
+
+        Zero LLM tokens when nothing is pending or quiet hours are still active.
+        """
+        cfg = self._get_config()
+        if not cfg.is_active or not cfg.background_radar.notify_via_gateway:
+            return 0, ""
+        now_dt = self._now_provider()
+        now_ts = int(now_dt.timestamp())
+        return self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+
     def ingest_external_finding(
         self,
         payload: Mapping[str, Any],
