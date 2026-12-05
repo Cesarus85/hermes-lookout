@@ -5,14 +5,67 @@ including clean zero-residue teardown.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta
 from pathlib import Path
+import re
 from typing import Any, Callable, Optional
 
 from .background_radar import BackgroundRadar
-from .config import VALID_MODES, VALID_NOTIFY_CHANNELS, ProactiveConfig
+from .config import VALID_MODES, VALID_NOTIFY_CHANNELS, ProactiveConfig, parse_quiet_hours
 from .conversation_guard import detect_native_schedule_cards
 from .normalize import fingerprint_text, normalize_text
 from .store import ProactiveStore, format_timestamp, local_day_start_timestamp
+
+
+_DURATION_RE = re.compile(r"^(\d+)(m|min|h|std|d|t)$", re.IGNORECASE)
+_CLOCK_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def parse_snooze_until(spec: str, now_dt: datetime) -> Optional[datetime]:
+    """Parse a human-friendly snooze duration or keyword into a future local datetime.
+
+    Supported formats: ``30m``, ``2h``, ``1d``, ``abend``/``evening``, ``nachmittag``/``afternoon``,
+    ``morgen``/``tomorrow``, ``woche``/``week``, or ``HH:MM``.
+    """
+    raw = (spec or "").strip().lower()
+    if not raw:
+        return None
+    m = _DURATION_RE.match(raw)
+    if m:
+        val = int(m.group(1))
+        unit = m.group(2).lower()
+        if val <= 0:
+            return None
+        if unit in {"m", "min"}:
+            return now_dt + timedelta(minutes=min(val, 10_080))
+        if unit in {"h", "std"}:
+            return now_dt + timedelta(hours=min(val, 336))
+        if unit in {"d", "t"}:
+            return now_dt + timedelta(days=min(val, 30))
+        return None
+    if raw in {"abend", "heuteabend", "evening"}:
+        target = now_dt.replace(hour=18, minute=0, second=0, microsecond=0)
+        if target <= now_dt:
+            target = target + timedelta(days=1)
+        return target
+    if raw in {"nachmittag", "afternoon"}:
+        target = now_dt.replace(hour=14, minute=0, second=0, microsecond=0)
+        if target <= now_dt:
+            target = target + timedelta(days=1)
+        return target
+    if raw in {"morgen", "tomorrow"}:
+        return (now_dt + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
+    if raw in {"woche", "week"}:
+        return now_dt + timedelta(days=7)
+    cm = _CLOCK_RE.match(raw)
+    if cm:
+        hh, mm = int(cm.group(1)), int(cm.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            target = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if target <= now_dt:
+                target = target + timedelta(days=1)
+            return target
+    return None
 
 
 class ProactiveController:
@@ -31,11 +84,13 @@ class ProactiveController:
         set_notify_enabled: Optional[Callable[[bool], None]] = None,
         set_notify_channel: Optional[Callable[[str], None]] = None,
         set_notify_limit: Optional[Callable[[int], None]] = None,
+        set_quiet_hours: Optional[Callable[[str], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
         set_car_scan: Optional[Callable[[bool], None]] = None,
         set_aggregate_profiles: Optional[Callable[[list[str]], None]] = None,
         gateway_injection_allowed: Optional[Callable[[], bool]] = None,
         native_cards_detector: Callable[[], bool] = detect_native_schedule_cards,
+        now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self._store = store
         self._get_config = get_config
@@ -47,11 +102,13 @@ class ProactiveController:
         self._set_notify_enabled = set_notify_enabled
         self._set_notify_channel = set_notify_channel
         self._set_notify_limit = set_notify_limit
+        self._set_quiet_hours = set_quiet_hours
         self._set_desktop_nudge = set_desktop_nudge
         self._set_car_scan = set_car_scan
         self._set_aggregate_profiles = set_aggregate_profiles
         self._gateway_injection_allowed = gateway_injection_allowed or (lambda: False)
         self._native_cards_detector = native_cards_detector
+        self._now_provider = now_provider or (lambda: datetime.now().astimezone())
 
     # ── Slash command (/proactive) ────────────────────────────────────────
 
@@ -78,6 +135,9 @@ class ProactiveController:
 
         if sub == "budget":
             return self._handle_budget(tokens[1:])
+
+        if sub in {"quiet", "quiet-hours"}:
+            return self._handle_quiet(tokens[1:])
 
         if sub == "inbox":
             return self._handle_inbox(tokens[1:])
@@ -178,6 +238,31 @@ class ProactiveController:
         else:
             lines.append("- Gesendet heute: `0`")
         return "\n".join(lines)
+
+    def _handle_quiet(self, args: list[str]) -> str:
+        cfg = self._get_config().delivery_gate
+        if not args:
+            cur = cfg.quiet_hours.raw if cfg.quiet_hours else "aus"
+            return (
+                f"Aktuelle Ruhezeiten (Quiet Hours): **`{cur}`**.\n"
+                "Nutzung: `/proact quiet <HH:MM-HH:MM>` (z. B. `23:00-07:00`) oder `/proact quiet off`."
+            )
+        if self._set_quiet_hours is None:
+            return "Quiet-Hours-Konfiguration ist in dieser Laufzeitumgebung nicht verfügbar."
+        raw = args[0].strip()
+        if raw.lower() in {"off", "aus", "none", "disabled"}:
+            self._set_quiet_hours("")
+            return "Ruhezeiten (Quiet Hours) wurden **ausgeschaltet** — Meldungen werden rund um die Uhr zugestellt."
+        parsed = parse_quiet_hours(raw)
+        if parsed is None:
+            return (
+                f"Ungültiges Zeitfenster `{raw}`. Erwartet wird `HH:MM-HH:MM` (z. B. `22:00-07:30`) oder `off`."
+            )
+        self._set_quiet_hours(parsed.raw)
+        return (
+            f"Ruhezeiten (Quiet Hours) gesetzt auf **`{parsed.raw}`** "
+            "(Funde in diesem Fenster werden geparkt und direkt danach zugestellt)."
+        )
 
     def _handle_radar_toggle(self, args: list[str]) -> str:
         if not args or args[0].lower() not in {"on", "off"}:
@@ -341,6 +426,28 @@ class ProactiveController:
         if action == "clear":
             count = self._store.clear_open_proposals()
             return f"{count} offene(r) Inbox-Vorschlag/Vorschläge geleert (gemerkte Ablehnungen bleiben erhalten)."
+        if action == "snooze":
+            if len(args) < 3 or not args[1].isdigit():
+                return (
+                    "Nutzung: `/proact inbox snooze <id> <30m|2h|1d|abend|morgen|HH:MM>` "
+                    "(z. B. `/proact inbox snooze 12 2h` oder `/proact inbox snooze 12 morgen`)."
+                )
+            pid = int(args[1])
+            now_dt = self._now_provider()
+            until_dt = parse_snooze_until(args[2], now_dt)
+            if until_dt is None:
+                return (
+                    f"Ungültige Snooze-Angabe `{args[2]}`. "
+                    "Erlaubt: `30m`, `2h`, `1d`, `abend`, `nachmittag`, `morgen`, `woche` oder `HH:MM`."
+                )
+            until_ts = int(until_dt.timestamp())
+            updated = self._store.snooze_proposal(pid, until_ts=until_ts, now_ts=int(now_dt.timestamp()))
+            if updated is None:
+                return f"Offener Vorschlag `#{pid}` nicht gefunden."
+            return (
+                f"Vorschlag `#{pid}` (**{updated['title']}**) bis **{format_timestamp(until_ts)}** verschoben — "
+                "wird danach automatisch wieder gemeldet."
+            )
         if action in {"accept", "dismiss", "decline"} and len(args) >= 2 and args[1].isdigit():
             pid = int(args[1])
             state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
@@ -365,21 +472,30 @@ class ProactiveController:
                 f"Vorschlag `#{pid}` als angenommen markiert: **{updated['title']}**\n"
                 f"Empfohlener nächster Schritt: {updated['suggested_action']}"
             )
-        return "Nutzung: `/proact inbox [list | accept <id> | dismiss <id> | decline <id> | clear]`"
+        return "Nutzung: `/proact inbox [list | accept <id> | snooze <id> <2h|morgen> | dismiss <id> | decline <id> | clear]`"
 
     def format_inbox(self) -> str:
         items = self._store.list_proposals(state="open", limit=20)
         if not items:
             return "Keine offenen Vorschläge in der Inbox. Starte bei Bedarf einen Read-Only-Scan mit `/proact scan`."
+        now_ts = int(self._now_provider().timestamp())
         lines = [f"**Proactive Inbox ({len(items)} offen):**"]
         for it in items:
             ts = format_timestamp(int(it["created_at"]))
+            snooze_ts = it.get("snooze_until")
+            snooze_tag = (
+                f" *(gesnoozed bis {format_timestamp(int(snooze_ts))})*"
+                if snooze_ts and int(snooze_ts) > now_ts
+                else ""
+            )
             lines.append(
-                f"- `#{it['id']}` [{it['source']}, {ts}] **{it['title']}**\n"
+                f"- `#{it['id']}` [{it['source']}, {ts}] **{it['title']}**{snooze_tag}\n"
                 f"  - *Warum:* {it['reason']}\n"
                 f"  - *Vorschlag:* {it['suggested_action']}"
             )
-        lines.append("Aktionen: `/proact inbox accept <id>` | `dismiss <id>` | `decline <id>`")
+        lines.append(
+            "Aktionen: `/proact inbox accept <id>` | `snooze <id> <30m|2h|1d|abend|morgen>` | `dismiss <id>` | `decline <id>`"
+        )
         return "\n".join(lines)
 
     def run_scan_command(self) -> str:
@@ -511,7 +627,8 @@ class ProactiveController:
             "**`/proact` Befehle:**",
             "- `/proact status` — aktueller Status & Zähler",
             "- `/proact mode <off|shadow|suggest|full>` — Modus umschalten",
-            "- `/proact inbox [list|accept <id>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
+            "- `/proact inbox [list|accept <id>|snooze <id> <2h|morgen>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
+            "- `/proact quiet [HH:MM-HH:MM|off]` — Ruhezeiten (Quiet Hours) live anpassen",
             "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
             "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
             "- `/proact notify <on|off|test|channel|limit|desktop>` — aktives Anstupsen (Telegram & App)",
@@ -530,7 +647,10 @@ class ProactiveController:
         sub = parser.add_subparsers(dest="proactive_cmd")
         sub.add_parser("status", help="Show current hermes-proactive status")
         sub.add_parser("doctor", help="Check active seams, isolation, and configuration")
-        sub.add_parser("inbox", help="List open read-only background radar proposals")
+        p_inbox = sub.add_parser("inbox", help="Manage read-only background radar proposals (list | accept | snooze | dismiss | decline | clear)")
+        p_inbox.add_argument("args", nargs="*")
+        p_quiet = sub.add_parser("quiet", help="Show or update quiet hours (HH:MM-HH:MM | off)")
+        p_quiet.add_argument("args", nargs="*")
         sub.add_parser("scan", help="Run a read-only background radar scan immediately")
         p_radar = sub.add_parser("radar", help="Toggle periodic read-only idle scanner (on | off)")
         p_radar.add_argument("state", choices=["on", "off"])
@@ -560,7 +680,10 @@ class ProactiveController:
             print(self.format_doctor())
             return 0
         if cmd == "inbox":
-            print(self.format_inbox())
+            print(self._handle_inbox([str(a) for a in getattr(args, "args", [])]))
+            return 0
+        if cmd == "quiet":
+            print(self._handle_quiet([str(a) for a in getattr(args, "args", [])]))
             return 0
         if cmd == "scan":
             print(self.run_scan_command())

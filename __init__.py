@@ -19,7 +19,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 
 def _start_deferred_push_flusher(
@@ -28,11 +28,12 @@ def _start_deferred_push_flusher(
     *,
     interval_seconds: float = 300.0,
 ) -> threading.Thread:
-    """Lightweight daemon thread flushing quiet-hours-deferred pushes promptly (0 tokens).
+    """Lightweight daemon thread flushing quiet-hours-deferred and snoozed pushes promptly (0 tokens).
 
-    When a finding arrives during quiet hours (e.g. 05:52), it stays in ``proposals`` with
-    ``notified_at IS NULL``. Instead of waiting up to 12 hours for the next ``radar`` idle
-    tick, this flusher checks every 5 minutes and delivers promptly after quiet hours end.
+    When a finding arrives during quiet hours (e.g. 05:52) or is snoozed by the user,
+    it stays in ``proposals`` with ``notified_at IS NULL``. Instead of waiting up to 12 hours
+    for the next ``radar`` idle tick, this flusher checks every 5 minutes and delivers promptly
+    as soon as quiet hours / snooze expire.
     """
     def _loop() -> None:
         while not stop_event.wait(max(30.0, float(interval_seconds))):
@@ -67,6 +68,9 @@ def register(ctx: Any) -> None:
 
     def _set_notify_limit(limit: int) -> None:
         ctx.set_config("background_radar.max_pushes_per_day", int(limit))
+
+    def _set_quiet_hours(raw: str) -> None:
+        ctx.set_config("delivery_gate.quiet_hours", str(raw))
 
     def _set_desktop_nudge(enabled: bool) -> None:
         ctx.set_config("background_radar.desktop_nudge_on_chat", bool(enabled))
@@ -164,6 +168,7 @@ def register(ctx: Any) -> None:
         set_notify_enabled=_set_notify_enabled,
         set_notify_channel=_set_notify_channel,
         set_notify_limit=_set_notify_limit,
+        set_quiet_hours=_set_quiet_hours,
         set_desktop_nudge=_set_desktop_nudge,
         set_car_scan=_set_car_scan,
         set_aggregate_profiles=_set_aggregate_profiles,
@@ -238,12 +243,12 @@ def register(ctx: Any) -> None:
     ctx.register_command(
         "proact",
         controller.handle_slash,
-        description="Control hermes-proactive (status, mode, inbox, scan, radar, notify, car, declines, repeats, budget, audit, doctor)",
-        args_hint="[status|mode|inbox|scan|radar|notify|car|declines|repeats|budget|audit|doctor]",
+        description="Control hermes-proactive (status, mode, inbox, quiet, scan, radar, notify, car, declines, repeats, budget, audit, doctor)",
+        args_hint="[status|mode|inbox|quiet|scan|radar|notify|car|declines|repeats|budget|audit|doctor]",
     )
     ctx.register_cli_command(
         "proactive",
-        help="Manage hermes-proactive (status, mode, inbox, scan, radar, notify, car, doctor, audit, teardown)",
+        help="Manage hermes-proactive (status, mode, inbox, quiet, scan, radar, notify, car, doctor, audit, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )
@@ -282,7 +287,25 @@ def register(ctx: Any) -> None:
                 except Exception:
                     pass
 
+        def _on_external_resolve(*args: Any, **kwargs: Any) -> None:
+            payload: Optional[dict[str, Any]] = None
+            if isinstance(kwargs.get("payload"), dict):
+                payload = kwargs["payload"]
+            elif kwargs and ("fingerprints" in kwargs or "fingerprint" in kwargs):
+                payload = dict(kwargs)
+            else:
+                for arg in reversed(args):
+                    if isinstance(arg, dict):
+                        payload = arg
+                        break
+            if isinstance(payload, dict):
+                try:
+                    radar.resolve_external_findings(payload)
+                except Exception:
+                    pass
+
         ctx.subscribe("hermes-proactive-comms:finding", _on_external_finding)
+        ctx.subscribe("hermes-proactive-comms:resolve", _on_external_resolve)
 
     # 5. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:

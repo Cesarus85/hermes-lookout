@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from .normalize import (
     extract_entity_anchors,
@@ -97,11 +97,12 @@ CREATE TABLE IF NOT EXISTS proposals (
     title TEXT NOT NULL,
     reason TEXT NOT NULL,             -- explicit "Warum?" explanation
     suggested_action TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined
+    state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined | resolved
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     notified_at INTEGER,
-    desktop_shown_at INTEGER
+    desktop_shown_at INTEGER,
+    snooze_until INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_state
     ON proposals (state, created_at);
@@ -214,6 +215,8 @@ class ProactiveStore:
                 conn.execute("ALTER TABLE proposals ADD COLUMN notified_at INTEGER")
             if "desktop_shown_at" not in cols:
                 conn.execute("ALTER TABLE proposals ADD COLUMN desktop_shown_at INTEGER")
+            if "snooze_until" not in cols:
+                conn.execute("ALTER TABLE proposals ADD COLUMN snooze_until INTEGER")
             _chmod_safe(db_file, 0o600)
             self._conn = conn
             self._active_dir = target_dir
@@ -808,17 +811,25 @@ class ProactiveStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def list_unshown_desktop_proposals(self, limit: int = 5) -> list[dict[str, Any]]:
+    def list_unshown_desktop_proposals(
+        self,
+        limit: int = 5,
+        *,
+        now_ts: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             conn = self._connect()
             rows = conn.execute(
                 """
                 SELECT * FROM proposals
-                WHERE state = 'open' AND desktop_shown_at IS NULL
+                WHERE state = 'open'
+                  AND desktop_shown_at IS NULL
+                  AND (snooze_until IS NULL OR snooze_until <= ?)
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (max(1, min(limit, 25)),),
+                (now, max(1, min(limit, 25))),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -840,17 +851,25 @@ class ProactiveStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def list_unnotified_open_proposals(self, limit: int = 5) -> list[dict[str, Any]]:
+    def list_unnotified_open_proposals(
+        self,
+        limit: int = 5,
+        *,
+        now_ts: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             conn = self._connect()
             rows = conn.execute(
                 """
                 SELECT * FROM proposals
-                WHERE state = 'open' AND notified_at IS NULL
+                WHERE state = 'open'
+                  AND notified_at IS NULL
+                  AND (snooze_until IS NULL OR snooze_until <= ?)
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (max(1, min(limit, 25)),),
+                (now, max(1, min(limit, 25))),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -912,7 +931,7 @@ class ProactiveStore:
             return dict(row) if row is not None else None
 
     def set_proposal_state(self, proposal_id: int, new_state: str, *, now_ts: Optional[int] = None) -> Optional[dict[str, Any]]:
-        if new_state not in {"open", "accepted", "dismissed", "declined"}:
+        if new_state not in {"open", "accepted", "dismissed", "declined", "resolved"}:
             raise ValueError(f"invalid proposal state: {new_state!r}")
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
@@ -924,14 +943,81 @@ class ProactiveStore:
                     conn.execute("ROLLBACK")
                     return None
                 conn.execute(
-                    "UPDATE proposals SET state = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE proposals SET state = ?, snooze_until = NULL, updated_at = ? WHERE id = ?",
                     (new_state, now, proposal_id),
                 )
                 conn.execute("COMMIT")
                 updated = dict(row)
                 updated["state"] = new_state
+                updated["snooze_until"] = None
                 updated["updated_at"] = now
                 return updated
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def snooze_proposal(
+        self,
+        proposal_id: int,
+        *,
+        until_ts: int,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Defer an open proposal until ``until_ts`` and clear notification markers so it re-notifies."""
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+                if row is None or str(row["state"]) != "open":
+                    conn.execute("ROLLBACK")
+                    return None
+                conn.execute(
+                    """
+                    UPDATE proposals
+                    SET snooze_until = ?, notified_at = NULL, desktop_shown_at = NULL, updated_at = ?
+                    WHERE id = ? AND state = 'open'
+                    """,
+                    (int(until_ts), now, proposal_id),
+                )
+                conn.execute("COMMIT")
+                updated = dict(row)
+                updated["snooze_until"] = int(until_ts)
+                updated["notified_at"] = None
+                updated["desktop_shown_at"] = None
+                updated["updated_at"] = now
+                return updated
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def resolve_proposals_by_fingerprints(
+        self,
+        fingerprints: Sequence[str],
+        *,
+        now_ts: Optional[int] = None,
+    ) -> int:
+        """Auto-resolve open proposals whose source item was read/completed/expired."""
+        unique = sorted({str(fp).strip() for fp in fingerprints if str(fp or "").strip()})
+        if not unique:
+            return 0
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                placeholders = ",".join("?" for _ in unique)
+                cur = conn.execute(
+                    f"""
+                    UPDATE proposals
+                    SET state = 'resolved', snooze_until = NULL, updated_at = ?
+                    WHERE state = 'open' AND fingerprint IN ({placeholders})
+                    """,
+                    [now, *unique],
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -999,6 +1085,8 @@ def format_timestamp(ts: int) -> str:
 
 
 _PROPOSAL_PREFIXES = (
+    "vip-mail:",
+    "vip-mail ",
     "wichtige mail:",
     "wichtige mail ",
     "mail ↔ kalender abgleich:",

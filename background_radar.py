@@ -192,11 +192,11 @@ class BackgroundRadar:
         if (user_message or "").strip().lower().startswith("/proact"):
             return None
 
-        unshown = self._store.list_unshown_desktop_proposals(limit=rcfg.max_proposals_per_scan)
+        now_ts = int(self._now_provider().timestamp())
+        unshown = self._store.list_unshown_desktop_proposals(limit=rcfg.max_proposals_per_scan, now_ts=now_ts)
         if not unshown:
             return None
 
-        now_ts = int(self._now_provider().timestamp())
         ids = [int(p["id"]) for p in unshown]
         self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
         return {"context": _format_desktop_context_nudge(unshown)}
@@ -333,6 +333,36 @@ class BackgroundRadar:
         if allow_push:
             self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
         return prop_id
+
+    def resolve_external_findings(self, payload: Mapping[str, Any]) -> int:
+        """Auto-resolve open proposals when a companion plugin signals the source item is gone/done."""
+        cfg = self._get_config()
+        if cfg.is_off or not isinstance(payload, Mapping):
+            return 0
+        fps: list[str] = []
+        raw_list = payload.get("fingerprints")
+        if isinstance(raw_list, (list, tuple, set)):
+            for item in raw_list:
+                s = str(item or "").strip()
+                if s:
+                    fps.append(s)
+        single = str(payload.get("fingerprint") or "").strip()
+        if single:
+            fps.append(single)
+        if not fps:
+            return 0
+        now_ts = int(self._now_provider().timestamp())
+        resolved = self._store.resolve_proposals_by_fingerprints(fps, now_ts=now_ts)
+        if resolved and cfg.is_shadow:
+            reason = str(payload.get("reason") or "external_resolve").strip()
+            self._store.log_shadow_event(
+                kind="external_resolve_shadow",
+                summary=f"Auto-resolved {resolved} open proposal(s) ({reason})",
+                detail={"count": resolved, "reason": reason},
+                limit=cfg.shadow_log_limit,
+                now_ts=now_ts,
+            )
+        return resolved
 
     def send_test_notification(self) -> tuple[bool, str]:
         """Send one controlled test proactive brief to the resolved home channel."""
@@ -502,7 +532,10 @@ class BackgroundRadar:
         if not cfg.is_active or not radar_cfg.notify_via_gateway:
             return 0, ""
 
-        pending = self._store.list_unnotified_open_proposals(limit=radar_cfg.max_proposals_per_scan)
+        pending = self._store.list_unnotified_open_proposals(
+            limit=radar_cfg.max_proposals_per_scan,
+            now_ts=now_ts,
+        )
         if not pending:
             return 0, ""
 
@@ -1084,7 +1117,10 @@ def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:
             f"  Vorschlag: {it['suggested_action']}"
         )
     lines.append("")
-    lines.append("Hinweis ans Ende setzen (1 Zeile): Antworten mit „ja/mach das“ oder `/proact inbox decline <id>` zum dauerhaften Ablehnen.")
+    lines.append(
+        "Hinweis ans Ende setzen (1 Zeile): Antworten mit „ja/mach das“, "
+        "`/proact inbox snooze <id> 2h` zum Verschieben oder `/proact inbox decline <id>` zum dauerhaften Ablehnen."
+    )
     return "\n".join(lines)
 
 

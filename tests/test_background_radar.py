@@ -896,6 +896,161 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIsNotNone(w1)
         self.assertIsNone(w2)
 
+    def test_v060_inbox_snooze_suppresses_until_deadline_then_flushes_and_nudges(self):
+        from hermes_proactive_pkg.commands import parse_snooze_until
+
+        base = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+        self.assertEqual(parse_snooze_until("30m", base), datetime(2026, 12, 5, 10, 30, tzinfo=timezone.utc))
+        self.assertEqual(parse_snooze_until("2h", base), datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(parse_snooze_until("1d", base), datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc))
+        self.assertEqual(parse_snooze_until("abend", base), datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual(parse_snooze_until("morgen", base), datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc))
+        self.assertEqual(parse_snooze_until("19:30", base), datetime(2026, 12, 5, 19, 30, tzinfo=timezone.utc))
+        self.assertIsNone(parse_snooze_until("quatsch", base))
+
+        clock = [base]
+        self.cfg_dict["background_radar"].update({
+            "notify_via_gateway": True,
+            "notify_channel": "both",
+            "notify_platform": "telegram",
+            "notify_chat_id": "123456",
+            "desktop_nudge_on_chat": True,
+        })
+        pushes: list[str] = []
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            inject_origin_provider=lambda text, _origin: (pushes.append(text) or True),
+            now_provider=lambda: clock[0],
+        )
+        ctrl = ProactiveController(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            set_mode=lambda _m: None,
+            profile_name_provider=lambda: "ares",
+            on_clear_runtime=lambda: None,
+            radar=radar,
+            now_provider=lambda: clock[0],
+        )
+        pid = radar.ingest_external_finding(
+            {
+                "fingerprint": "mail-snooze-test",
+                "source": "mail",
+                "title": "Wichtige Mail: Steuerbeleg prüfen",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Später prüfen.",
+            },
+            allow_push=True,
+        )
+        self.assertIsNotNone(pid)
+        assert pid is not None
+        self.assertEqual(len(pushes), 1)
+        self.assertIsNotNone(radar.on_pre_llm_call_desktop_nudge(session_id="local-1", user_message="hi", platform="desktop"))
+
+        # User snoozes the proposal for 2 hours (until 12:00)
+        reply = ctrl.handle_slash(f"inbox snooze {pid} 2h")
+        self.assertIn("verschoben", reply)
+        self.assertIn("gesnoozed bis", ctrl.format_inbox())
+
+        # At 11:00 -> still snoozed: neither Telegram flush nor Desktop nudge fires
+        clock[0] = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)
+        flushed_early, _ = radar.flush_pending_pushes()
+        self.assertEqual(flushed_early, 0)
+        self.assertEqual(len(pushes), 1)
+        self.assertIsNone(radar.on_pre_llm_call_desktop_nudge(session_id="local-1", user_message="hi", platform="desktop"))
+
+        # At 12:01 -> snooze elapsed: both Telegram flush & Desktop nudge re-deliver!
+        clock[0] = datetime(2026, 12, 5, 12, 1, tzinfo=timezone.utc)
+        flushed_due, _ = radar.flush_pending_pushes()
+        self.assertEqual(flushed_due, 1)
+        self.assertEqual(len(pushes), 2)
+        nudge = radar.on_pre_llm_call_desktop_nudge(session_id="local-1", user_message="hi", platform="desktop")
+        self.assertIsNotNone(nudge)
+        assert nudge is not None
+        self.assertIn("Steuerbeleg", nudge["context"])
+
+    def test_v060_quiet_hours_slash_command_and_validation(self):
+        saved: list[str] = []
+        ctrl = ProactiveController(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            set_mode=lambda _m: None,
+            profile_name_provider=lambda: "ares",
+            on_clear_runtime=lambda: None,
+            radar=self.radar,
+            set_quiet_hours=lambda v: (saved.append(v), self.cfg_dict.setdefault("delivery_gate", {}).__setitem__("quiet_hours", v)),
+        )
+        out_set = ctrl.handle_slash("quiet 23:00-07:00")
+        self.assertIn("23:00-07:00", out_set)
+        self.assertEqual(saved[-1], "23:00-07:00")
+        qh = load_proactive_config(self.cfg_dict).delivery_gate.quiet_hours
+        self.assertIsNotNone(qh)
+        assert qh is not None
+        self.assertTrue(qh.contains(23, 30))
+        self.assertFalse(qh.contains(7, 15))
+
+        out_bad = ctrl.handle_slash("quiet 99:00-10:00")
+        self.assertIn("Ungültig", out_bad)
+        self.assertEqual(len(saved), 1)
+
+        out_off = ctrl.handle_slash("quiet off")
+        self.assertIn("ausgeschaltet", out_off)
+        self.assertEqual(saved[-1], "")
+        self.assertIsNone(load_proactive_config(self.cfg_dict).delivery_gate.quiet_hours)
+
+    def test_v060_event_bus_auto_resolve_unpacked_kwargs(self):
+        subs: dict[str, list] = {}
+        orig_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(self.home)
+        try:
+            class _FakeCtx:
+                profile_name = "ares"
+                def get_config(self, key, default=None):
+                    return {"mode": "suggest", "background_radar": {"enabled": True, "notify_via_gateway": False}}.get(key, default)
+                def set_config(self, *_a): pass
+                def register_system_prompt_section(self, *_a, **_kw): pass
+                def register_hook(self, *_a, **_kw): pass
+                def register_command(self, *_a, **_kw): pass
+                def register_cli_command(self, *_a, **_kw): pass
+                def register_idle_task(self, *_a, **_kw): pass
+                def subscribe(self, event, cb):
+                    subs.setdefault(event, []).append(cb)
+                def on_unload(self, cb):
+                    self._unload = cb
+
+            ctx = _FakeCtx()
+            pkg.register(ctx)
+            self.assertIn("hermes-proactive-comms:finding", subs)
+            self.assertIn("hermes-proactive-comms:resolve", subs)
+
+            subs["hermes-proactive-comms:finding"][0](
+                fingerprint="mail-resolve-1",
+                source="mail",
+                title="Wichtige Mail: Termin Optiker",
+                reason="Ungelesene Mail von Optiker",
+                suggested_action="Im Kalender prüfen.",
+            )
+            store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+            self.assertEqual(len(store.list_proposals(state="open")), 1)
+
+            # Companion emits resolve event (unpacked kwargs matching plugins_dispatch.py)
+            subs["hermes-proactive-comms:resolve"][0](
+                fingerprints=["mail-resolve-1"],
+                reason="read_or_past",
+            )
+            self.assertEqual(len(store.list_proposals(state="open")), 0)
+            resolved_rows = store.list_proposals(state="resolved")
+            self.assertEqual(len(resolved_rows), 1)
+            self.assertEqual(resolved_rows[0]["fingerprint"], "mail-resolve-1")
+            store.close()
+            ctx._unload()
+        finally:
+            if orig_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = orig_home
+
 
 if __name__ == "__main__":
     unittest.main()
