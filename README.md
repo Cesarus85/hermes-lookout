@@ -10,10 +10,11 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
 * Keine externen Python-Abhängigkeiten (reine Python-Standardbibliothek), besteht `hermes plugins validate` mit `security scan — safe` und `no core override`.
 * Startet nach Installation standardmäßig im **`shadow`-Modus** (rein beobachtend, null Eingriffe).
 
-## Module (`v0.5.0`)
+## Module (`v0.5.4`)
 
 1. **Gesprächs-Proaktivität (`conversation_guard`)**
    * Injiziert im aktiven Modus (`suggest`/`full`) auf interaktiven Surfaces (nie auf `api_server` oder Cron) eine kompakte Proaktivitäts- & **Kalender-zuerst-Regel**: feste Termine zuerst in den Kalender, Aufgaben/Notizen in Vault/Family Brain, zeitversetzte Erinnerungen/Watcher als Cronjob.
+   * Validiert `script`- und `monitor_script`-Pfade in `pre_tool_call` (streng *read-only*), bevor eine Bestätigungskarte erscheint, und blockt fehlende Dateien oder leere `no_agent`-Jobs sofort.
    * Prüft `cronjob_manage` (`create`/`update`) gegen `cron/jobs.json` (*read-only*) auf Duplikate (Name, Prompt, Skript) sowie gegen gemerkte Ablehnungen (`declines`, inkl. Entity-Ankern wie `#158538`, bereinigten Kern-Betreffs und 2-Wort-Subset-Abgleich).
    * Erzwingt eine Vorschau-Bestätigung (`approve`, inkl. Mode/Skript/Repeat/Delivery), solange Upstream-PR `#158289` noch nicht im Core ist.
    * **Phantom- & Dangling-Schedule-Guard** für lokale Modelle: Erkennt falsche Erinnerungs-Zusagen und abgebrochene Ankündigungen, ohne legitime Reminder-Tools (`family_brain_*`, `calendar_*`) oder Terminal-Kalender-Skills (`google_api.py calendar create`, `gog calendar`, `gcalcli`) sowie Streaming (`hold_stream=False`) zu stören.
@@ -25,9 +26,9 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
      * `markdown_tasks`: liest Markdown-/Obsidian-/Family-Brain-Vaults (*read-only*, Auto-Discovery für `family-brain/config.json`) und erkennt überfällige Aufgaben, anstehende Termine ohne Erinnerung sowie Konflikte.
      * `mcp_sources` *(optional)*: nur explizit freigegebene Read-Only-MCP-Tools.
      * **Multi-Profil-Eskalations-Trichter (`/proact funnel add <profil>`):** Liest optional offene Funde aus anderen Hermes-Profilen (z. B. `jarvis`, `vision`) streng **read-only** (`?mode=ro`) in eine zentrale Triage-Inbox zusammen — ohne jemals in fremde Profile zu schreiben.
-     * **Companion Event-Bus (`hermes-proactive-comms:finding`):** Nimmt Funde von [`hermes-proactive-comms`](https://github.com/Cesarus85/hermes-proactive-comms) (E-Mail & Kalender) entgegen und leitet sie durch dieselbe Anti-Noise-, Decline- und Zustell-Pipeline.
+     * **Companion Event-Bus (`hermes-proactive-comms:finding`):** Nimmt Funde von [`hermes-proactive-comms`](https://github.com/Cesarus85/hermes-proactive-comms) (E-Mail & Kalender, inkl. Echtzeit-`IMAP IDLE`) entgegen und leitet sie durch dieselbe Anti-Noise-, Decline-, datumsbewusste Duplikat- und Zustell-Pipeline.
    * **Zustellung (`/proact notify`):**
-     * **Messaging / Telegram (`auto` / `telegram` / `both`):** Proaktiver Push außerhalb der Ruhezeiten (Default `max_pushes_per_day: 5`, erfordert `plugins.entries.hermes-proactive.allow_gateway_injection: true` + konfigurierten Home-Channel wie `TELEGRAM_HOME_CHANNEL`).
+     * **Messaging / Telegram (`auto` / `telegram` / `both`):** Proaktiver Push außerhalb der Ruhezeiten (konfigurierbar über `/proact notify limit <0..100>`, Default `5/Tag`, erfordert `plugins.entries.hermes-proactive.allow_gateway_injection: true` + konfigurierten Home-Channel wie `TELEGRAM_HOME_CHANNEL`). Nachts während Quiet Hours geparkte Funde werden alle 5 Min. geprüft und pünktlich nach Ende der Ruhezeiten gebündelt zugestellt.
      * **Hermes Desktop- / iOS-App (`desktop` / `both`):** Einmaliger **interaktiver** In-Chat-Hinweis über `pre_llm_call`-Kontext beim nächsten Chat-Turn, sodass der Hinweis im echten Verlauf steht und du direkt darauf antworten kannst.
 3. **Anti-Noise Delivery Gate (`delivery_gate`)** *(für agent-backed Cron-Läufe)*
    * **Repeat-Guard:** Nach *N* identischen normalisierten Ausgaben (Default 3, Zahlen/Zeiten ignoriert) einmaliger Pause-Hinweis, danach `[SILENT]`.
