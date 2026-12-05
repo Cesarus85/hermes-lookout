@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import threading
@@ -766,6 +767,7 @@ class ProactiveStore:
         """
         cand_core = _strip_proposal_prefix(title)
         structured_src = (source or "").strip().lower() in {"mail", "calendar", "mail_calendar"}
+        cand_dates = _extract_datetime_markers(cand_core) if structured_src else frozenset()
         cand_text = cand_core if structured_src else f"{cand_core} {reason}".strip()
         with self._lock:
             conn = self._connect()
@@ -776,6 +778,13 @@ class ProactiveStore:
             ex_core = _strip_proposal_prefix(str(row["title"] or ""))
             if not cand_core or not ex_core:
                 continue
+            # Two mail/calendar items carrying distinct explicit dates/times (e.g.
+            # "Training Extra - 29. Dez." vs "4. Jan." vs "7. Jan.") are distinct events,
+            # not duplicates of one another.
+            if structured_src and cand_dates:
+                ex_dates = _extract_datetime_markers(ex_core)
+                if ex_dates and cand_dates != ex_dates:
+                    continue
             if text_similarity(cand_core, ex_core) >= similarity_threshold:
                 return True
             if token_overlap_score(cand_core, ex_core) >= 0.80:
@@ -1006,6 +1015,29 @@ _PROPOSAL_PREFIXES = (
     "überfälliger cronjob:",
     "fehlgeschlagener cronjob:",
 )
+
+
+_DATETIME_MARKER_RE = re.compile(
+    r"\b(?:"
+    r"\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}\.\d{1,2}\.(?:\d{2,4})?"
+    r"|\d{1,2}\.\s*(?:jan|feb|mär|mar|apr|mai|may|jun|jul|aug|sep|okt|oct|nov|dez|dec)[a-zäöü]*\.?"
+    r"|\d{1,2}:\d{2}"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_datetime_markers(text: str) -> frozenset[str]:
+    """Extract normalized date/time tokens from a title so distinct dated events stay separate."""
+    if not text:
+        return frozenset()
+    out: set[str] = set()
+    for m in _DATETIME_MARKER_RE.finditer(text):
+        tok = re.sub(r"\s+", " ", m.group(0).strip().lower()).rstrip(".")
+        if tok:
+            out.add(tok)
+    return frozenset(out)
 
 
 def _strip_proposal_prefix(title: str) -> str:

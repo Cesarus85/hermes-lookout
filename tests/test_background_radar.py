@@ -836,6 +836,66 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(count_again, 0)
         self.assertEqual(len(pushes), 1)
 
+    def test_v053_distinct_dated_mail_invites_not_collapsed_while_same_date_deduplicates(self):
+        # 3 distinct dates for the same series -> ALL 3 must be ingested!
+        p1 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "inv-1",
+                "source": "mail",
+                "title": "Wichtige Mail: Einladung: Training Schützen Extra - Do 7. Jan. 2027 16:00",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        p2 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "inv-2",
+                "source": "mail",
+                "title": "Wichtige Mail: Einladung: Training Schützen Extra - Mo 4. Jan. 2027 16:00",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        p3 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "inv-3",
+                "source": "mail",
+                "title": "Wichtige Mail: Einladung: Training Schützen Extra - Di 29. Dez. 2026 16:00",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        self.assertIsNotNone(p1)
+        self.assertIsNotNone(p2)
+        self.assertIsNotNone(p3)
+
+        # Two identical weekly invites with the same time -> 2nd MUST still be deduplicated!
+        w1 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "wk-1",
+                "source": "mail",
+                "title": "Wichtige Mail: Aktualisierte Einladung: Schützen - Wöchentlich von 17:30 bis 19",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        w2 = self.radar.ingest_external_finding(
+            {
+                "fingerprint": "wk-2",
+                "source": "mail",
+                "title": "Wichtige Mail: Aktualisierte Einladung: Schützen - Wöchentlich von 17:30 bis 19",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+            },
+            allow_push=False,
+        )
+        self.assertIsNotNone(w1)
+        self.assertIsNone(w2)
+
 
 if __name__ == "__main__":
     unittest.main()
