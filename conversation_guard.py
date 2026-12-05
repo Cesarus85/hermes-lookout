@@ -186,6 +186,7 @@ class ConversationGuard:
         script = str(payload.get("script") or "").strip()
         monitor_script = str(payload.get("monitor_script") or "").strip()
         monitor_url = str(payload.get("monitor_url") or "").strip()
+        workdir = str(payload.get("workdir") or "").strip()
         no_agent = bool(payload.get("no_agent"))
         repeat_raw = payload.get("repeat")
         schedule_raw = payload.get("schedule") or ""
@@ -196,6 +197,34 @@ class ConversationGuard:
         prompt_norm = normalize_text(material_text, strip_numbers=True)
         fp = fingerprint_text(f"{schedule_norm}|{material_text}", strip_numbers=True)
         summary = (name or prompt[:80] or script or schedule_norm or "scheduled job").strip()
+
+        # 0. Pre-flight validation of referenced script / monitor_script paths (read-only)
+        script_err = _validate_cron_script_fields(
+            no_agent=no_agent,
+            script=script,
+            monitor_script=monitor_script,
+            workdir=workdir,
+            hermes_home=self._hermes_home_provider(),
+            action=action,
+        )
+        if script_err is not None:
+            if cfg.is_shadow:
+                self._store.log_shadow_event(
+                    kind="invalid_script_shadow",
+                    session_id=session_id,
+                    target_key=target_key,
+                    summary=f"Would block cronjob {action} due to invalid script: {script_err}",
+                    detail={"script": script, "monitor_script": monitor_script},
+                    limit=cfg.shadow_log_limit,
+                )
+                return None
+            return {
+                "action": "block",
+                "message": (
+                    f"{script_err} Verify or create the script file first before calling "
+                    "cronjob_manage, and do not claim the job was scheduled."
+                ),
+            }
 
         # 1. Duplicate check against read-only cron/jobs.json
         if cfg.conversation_guard.duplicate_veto and action == "create":
@@ -674,6 +703,69 @@ def _is_trusted_reminder_mutation(
         if act in {"list", "get", "read", "search", "status", "view", "show"}:
             return False
     return True
+
+
+_SHELL_META_RE = re.compile(r"[|;&><$`\n]")
+_SCRIPT_EXTENSIONS = (".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".mjs", ".rb", ".pl")
+_INTERPRETER_PREFIXES = ("python", "python3", "bash", "sh", "zsh", "node", "ruby", "perl")
+
+
+def _extract_script_candidate_path(raw: str) -> Optional[str]:
+    """Return a filesystem path candidate if ``raw`` references a script file, else None."""
+    text = (raw or "").strip()
+    if not text or _SHELL_META_RE.search(text):
+        return None
+    parts = text.split()
+    if len(parts) == 1:
+        tok = parts[0].strip("'\"")
+        if tok.startswith(("/", "~/", "./", "../")) or tok.lower().endswith(_SCRIPT_EXTENSIONS):
+            return tok
+        return None
+    first = Path(parts[0].strip("'\"")).name.lower()
+    if any(first == p or first.startswith(p + "3") for p in _INTERPRETER_PREFIXES):
+        second = parts[1].strip("'\"")
+        if not second.startswith("-") and (
+            second.startswith(("/", "~/", "./", "../")) or second.lower().endswith(_SCRIPT_EXTENSIONS)
+        ):
+            return second
+    return None
+
+
+def _validate_cron_script_fields(
+    *,
+    no_agent: bool,
+    script: str,
+    monitor_script: str,
+    workdir: str,
+    hermes_home: Path,
+    action: str,
+) -> Optional[str]:
+    """Validate script & monitor_script paths strictly read-only before scheduling."""
+    if no_agent and action == "create" and not script:
+        return "Cronjob with `no_agent=true` requires a `script` path or command."
+
+    for field_name, raw_val in (("script", script), ("monitor_script", monitor_script)):
+        if not raw_val:
+            continue
+        candidate = _extract_script_candidate_path(raw_val)
+        if not candidate:
+            continue
+        p = Path(candidate).expanduser()
+        checked_paths: list[Path] = []
+        if p.is_absolute():
+            checked_paths.append(p)
+        else:
+            if workdir:
+                checked_paths.append(Path(workdir).expanduser() / p)
+            checked_paths.append(hermes_home / p)
+            checked_paths.append(hermes_home / "scripts" / p)
+            checked_paths.append(p)
+        if any(cp.is_file() for cp in checked_paths):
+            continue
+        if any(cp.is_dir() for cp in checked_paths):
+            return f"The referenced `{field_name}` path is a directory, not a file: `{candidate}`."
+        return f"The referenced `{field_name}` file does not exist: `{candidate}`."
+    return None
 
 
 def _looks_like_tool_error(raw: str, lowered: str) -> bool:

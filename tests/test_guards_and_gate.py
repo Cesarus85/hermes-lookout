@@ -142,6 +142,10 @@ class TestConversationGuard(unittest.TestCase):
         self.assertIsNone(self.guard.on_pre_tool_call(tool_name="cronjob_manage", args=args, task_id="t-api"))
 
     def test_script_only_card_preview_and_script_duplicate(self):
+        # Seed the script file under hermes_home/scripts/ so pre-flight script check passes
+        gh_script = self.home / "scripts" / "gh_watch.py"
+        gh_script.parent.mkdir(parents=True, exist_ok=True)
+        gh_script.write_text("print('ok')\n", encoding="utf-8")
         # Card explicitly shows script-only mode, script name, repeat, and deliver=all warning
         verdict = self.guard.on_pre_tool_call(
             tool_name="cronjob_manage",
@@ -261,6 +265,69 @@ class TestConversationGuard(unittest.TestCase):
             )
         )
         self.assertEqual(len(self.store.list_created_jobs()), 1)
+
+    def test_v054_pre_tool_call_validates_script_and_monitor_script_paths(self):
+        # Missing script path -> blocked BEFORE approval card!
+        res_missing = self.guard.on_pre_tool_call(
+            tool_name="cronjob_manage",
+            args={
+                "action": "create",
+                "name": "Ghost Script",
+                "no_agent": True,
+                "script": str(self.home / "scripts" / "does_not_exist.py"),
+                "schedule": "every 1h",
+            },
+            session_id="s-script-1",
+            platform="telegram",
+        )
+        assert res_missing is not None
+        self.assertEqual(res_missing["action"], "block")
+        self.assertIn("does not exist", res_missing["message"])
+
+        # no_agent=True without script -> blocked!
+        res_empty = self.guard.on_pre_tool_call(
+            tool_name="cronjob_manage",
+            args={"action": "create", "name": "Empty NoAgent", "no_agent": True, "schedule": "every 1h"},
+            session_id="s-script-2",
+            platform="telegram",
+        )
+        assert res_empty is not None
+        self.assertEqual(res_empty["action"], "block")
+
+        # Existing script -> proceeds cleanly to approval card!
+        script_file = self.home / "scripts" / "real_check.py"
+        script_file.parent.mkdir(parents=True, exist_ok=True)
+        script_file.write_text("print('ok')\n", encoding="utf-8")
+        res_ok = self.guard.on_pre_tool_call(
+            tool_name="cronjob_manage",
+            args={
+                "action": "create",
+                "name": "Real Script",
+                "no_agent": True,
+                "script": str(script_file),
+                "schedule": "every 1h",
+            },
+            session_id="s-script-3",
+            platform="telegram",
+        )
+        assert res_ok is not None
+        self.assertEqual(res_ok["action"], "approve")
+
+        # Inline shell command with pipe/env -> NOT falsely blocked!
+        res_inline = self.guard.on_pre_tool_call(
+            tool_name="cronjob_manage",
+            args={
+                "action": "create",
+                "name": "Inline Check",
+                "prompt": "Report status",
+                "monitor_script": "curl -s https://example.com | grep -q ok",
+                "schedule": "every 1h",
+            },
+            session_id="s-script-4",
+            platform="telegram",
+        )
+        assert res_inline is not None
+        self.assertEqual(res_inline["action"], "approve")
 
 
 class TestDeliveryGate(unittest.TestCase):

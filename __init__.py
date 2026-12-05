@@ -19,7 +19,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 
 def _start_deferred_push_flusher(
