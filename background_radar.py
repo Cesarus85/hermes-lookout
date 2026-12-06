@@ -297,7 +297,7 @@ class BackgroundRadar:
             return None
 
         source = str(payload.get("source") or "external").strip()[:64]
-        suggested_action = str(payload.get("suggested_action") or "Im Chat prüfen oder ablehnen.").strip()
+        suggested_action = str(payload.get("suggested_action") or "Review in chat or decline.").strip()
         match_text = str(payload.get("match_text") or f"{title} {reason}").strip()
         fp = str(payload.get("fingerprint") or "").strip() or fingerprint_text(
             f"ext:{source}:{title}:{reason}", strip_numbers=True
@@ -385,21 +385,21 @@ class BackgroundRadar:
         cfg = self._get_config()
         origin = self.resolve_notify_target(cfg)
         if origin is None:
-            return False, "Kein Home-Channel gefunden (prüfe z. B. TELEGRAM_HOME_CHANNEL in .env oder notify_platform/notify_chat_id)."
+            return False, "No home channel found (check TELEGRAM_HOME_CHANNEL in .env or notify_platform/notify_chat_id)."
         if self._inject_origin_provider is None:
-            return False, "Kein aktiver Gateway-Injector verfügbar (nur im laufenden Gateway möglich)."
+            return False, "No active gateway injector available (only works inside the running gateway)."
         brief = (
-            "[hermes-proactive test] Bitte melde dich mit einem einzigen kurzen Satz beim Nutzer: "
-            "„Proaktive Radar-Benachrichtigungen für dieses Profil funktionieren — ich melde mich künftig "
-            "nur, wenn wirklich etwas Neues anliegt.“ Führe KEINE Tools aus."
+            "[hermes-proactive test] Reply to the user in their preferred language with one brief sentence: "
+            "\"Proactive radar notifications for this profile are working — I will only reach out when something "
+            "genuinely new comes up.\" Do NOT run any tools."
         )
         ok = bool(self._inject_origin_provider(brief, origin))
         target_label = f"{origin.get('platform')}:{_mask_id(str(origin.get('chat_id') or ''))}"
         if ok:
-            return True, f"Test-Benachrichtigung an `{target_label}` übergeben."
+            return True, f"Test notification handed off to `{target_label}`."
         return False, (
-            f"Gateway hat die Zustellung an `{target_label}` abgelehnt. "
-            "Prüfe, ob `plugins.entries.hermes-proactive.allow_gateway_injection: true` in `config.yaml` gesetzt ist."
+            f"Gateway rejected delivery to `{target_label}`. "
+            "Verify that `plugins.entries.hermes-proactive.allow_gateway_injection: true` is set in `config.yaml`."
         )
 
     def run_scan(self, *, force: bool = False, allow_push: bool = False) -> ScanReport:
@@ -654,12 +654,12 @@ class BackgroundRadar:
                     results.append(CandidateProposal(
                         fingerprint=fp,
                         source="cron_health",
-                        title="Cron-Scheduler hängt (kein Heartbeat)",
+                        title="Cron scheduler stalled (stale heartbeat)",
                         reason=(
-                            f"`cron/{ticker_file.name}` wurde seit {int(round(age_min))} Min. nicht mehr "
-                            "aktualisiert — geplante Jobs laufen möglicherweise nicht."
+                            f"`cron/{ticker_file.name}` has not been updated for {int(round(age_min))} min — "
+                            "scheduled jobs may not be running."
                         ),
-                        suggested_action="Prüfe `hermes gateway status` oder die Cron-Logs auf einen hängenden Scheduler.",
+                        suggested_action="Check `hermes gateway status` or the cron logs for a stalled scheduler.",
                         match_text="cron scheduler ticker heartbeat stale deadman",
                     ))
 
@@ -673,14 +673,14 @@ class BackgroundRadar:
             last_err = str(job.get("last_delivery_error") or job.get("last_error") or "").strip()
             already_failing = streak >= 2 or bool(job.get("last_delivery_error"))
             if already_failing:
-                err_snippet = format_preview_snippet(last_err, max_len=90) or "unbekannter Fehler"
+                err_snippet = format_preview_snippet(last_err, max_len=90) or "unknown error"
                 fp = fingerprint_text(f"cron_health:fail:{job_id}:{streak >= 2}:{bool(job.get('last_delivery_error'))}", strip_numbers=False)
                 results.append(CandidateProposal(
                     fingerprint=fp,
                     source="cron_health",
-                    title=f"Fehlgeschlagener Cronjob: {name}",
-                    reason=f"Job `{job_id}` hat failure_streak={streak} (Fehler: {err_snippet}).",
-                    suggested_action=f"Prüfe `hermes cron runs {job_id}` oder pausiere mit `hermes cron pause {job_id}`.",
+                    title=f"Failed cron job: {name}",
+                    reason=f"Job `{job_id}` has failure_streak={streak} (error: {err_snippet}).",
+                    suggested_action=f"Inspect with `hermes cron runs {job_id}` or pause with `hermes cron pause {job_id}`.",
                     match_text=f"cron health failure {name} {job_id}",
                 ))
 
@@ -699,7 +699,7 @@ class BackgroundRadar:
                     overdue_s = (now - next_run_dt).total_seconds()
                     if overdue_s >= overdue_threshold_s:
                         overdue_h = overdue_s / 3600.0
-                        when_s = next_run_dt.astimezone(tz).strftime("%d.%m. %H:%M")
+                        when_s = next_run_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M")
                         fp = fingerprint_text(
                             f"cron_health:stale:{job_id}:{next_run_dt.date().isoformat()}",
                             strip_numbers=False,
@@ -707,12 +707,12 @@ class BackgroundRadar:
                         results.append(CandidateProposal(
                             fingerprint=fp,
                             source="cron_health",
-                            title=f"Überfälliger Cronjob: {name}",
+                            title=f"Overdue cron job: {name}",
                             reason=(
-                                f"Job `{job_id}` war laut `next_run_at` am {when_s} fällig "
-                                f"(überfällig seit {overdue_h:.1f} h) — evtl. stiller Abbruch oder hängender Claim."
+                                f"Job `{job_id}` was due at {when_s} according to `next_run_at` "
+                                f"(overdue by {overdue_h:.1f}h) — possible silent exit or stuck claim."
                             ),
-                            suggested_action=f"Prüfe `hermes cron runs {job_id}` oder starte den Job neu.",
+                            suggested_action=f"Check `hermes cron runs {job_id}` or trigger/restart the job.",
                             match_text=f"stale overdue cronjob {name} {job_id}",
                         ))
 
@@ -725,9 +725,9 @@ class BackgroundRadar:
                     results.append(CandidateProposal(
                         fingerprint=fp,
                         source="cron_health",
-                        title=f"Ungated Agent-Watcher: {name}",
-                        reason=f"Job `{job_id}` weckt alle {int(minutes)}m das LLM ohne `monitor_script`/`monitor_url`.",
-                        suggested_action=f"Ergänze ein Change-Gate (`monitor_script`) für `{job_id}`, damit ruhige Ticks 0 Tokens kosten.",
+                        title=f"Ungated agent watcher: {name}",
+                        reason=f"Job `{job_id}` wakes the LLM every {int(minutes)}m without a `monitor_script`/`monitor_url`.",
+                        suggested_action=f"Add a change gate (`monitor_script`) to `{job_id}` so quiet ticks cost 0 tokens.",
                         match_text=f"ungated monitor script watcher {name} {job_id}",
                     ))
 
@@ -737,9 +737,9 @@ class BackgroundRadar:
                 results.append(CandidateProposal(
                     fingerprint=fp,
                     source="cron_health",
-                    title=f"Breite Zustellung (`deliver: all`): {name}",
-                    reason=f"Job `{job_id}` liefert an alle verbundenen Kanäle gleichzeitig (`deliver: all`).",
-                    suggested_action=f"Grenze das Ziel von `{job_id}` ggf. auf einen einzelnen Kanal (z. B. `telegram`) ein.",
+                    title=f"Broadcast delivery (`deliver: all`): {name}",
+                    reason=f"Job `{job_id}` delivers to every connected channel simultaneously (`deliver: all`).",
+                    suggested_action=f"Scope `{job_id}` to a single target channel (e.g. `telegram`) if broadcasts are noisy.",
                     match_text=f"deliver all channels {name} {job_id}",
                 ))
         return results
@@ -792,7 +792,7 @@ class BackgroundRadar:
             label = Path(peer).name if Path(peer).is_absolute() else peer
             db_path = self.resolve_peer_ledger_path(peer, home=home)
             if db_path is None:
-                errors.append(f"peer_profiles: Profil `{label}` hat noch keine Proactive-Inbox (`ledger.db`).")
+                errors.append(f"peer_profiles: profile `{label}` does not have a proactive inbox (`ledger.db`) yet.")
                 continue
             rows, err = _read_peer_open_proposals_ro(db_path)
             if err:
@@ -803,14 +803,14 @@ class BackgroundRadar:
                 orig_reason = str(row.get("reason") or "").strip()
                 orig_fp = str(row.get("fingerprint") or "").strip() or fingerprint_text(orig_title, strip_numbers=True)
                 orig_src = str(row.get("source") or "radar").strip()
-                orig_action = str(row.get("suggested_action") or "Im Profil prüfen.").strip()
+                orig_action = str(row.get("suggested_action") or "Review in the peer profile.").strip()
                 if not orig_title:
                     continue
                 results.append(CandidateProposal(
                     fingerprint=f"peer:{label}:{orig_fp}",
                     source=f"peer:{label}",
                     title=f"[{label}] {orig_title}",
-                    reason=f"Aus Profil `{label}` ({orig_src}): {orig_reason}",
+                    reason=f"From profile `{label}` ({orig_src}): {orig_reason}",
                     suggested_action=orig_action,
                     match_text=f"{label} {orig_title} {orig_reason}",
                 ))
@@ -910,14 +910,14 @@ class BackgroundRadar:
             snippet = format_preview_snippet(text, max_len=110)
             fp = fingerprint_text(f"session_cue:{normalize_text(snippet, strip_numbers=True)}", strip_numbers=True)
             prop_source = "car_sessions" if is_api else "recent_sessions"
-            title_prefix = "Offener Punkt aus Auto/API" if is_api else "Offener Punkt aus Chat"
-            reason_prefix = "Weil du kürzlich im Auto/API-Chat sagtest" if is_api else "Weil du kürzlich sagtest"
+            title_prefix = "Open item from API/Voice" if is_api else "Open item from chat"
+            reason_prefix = "Because you recently mentioned in an API/voice session" if is_api else "Because you recently mentioned"
             results.append(CandidateProposal(
                 fingerprint=fp,
                 source=prop_source,
                 title=f"{title_prefix}: {format_preview_snippet(text, max_len=70)}",
-                reason=f"{reason_prefix}: „{snippet}“ — kein passender Cronjob gefunden.",
-                suggested_action="Falls gewünscht, bitte Ares im Chat um eine passende Erinnerung oder einen Watcher.",
+                reason=f"{reason_prefix}: \"{snippet}\" — no matching scheduled job found.",
+                suggested_action="If helpful, ask your assistant in chat to create a reminder or watcher.",
                 match_text=text,
             ))
         return results, None
@@ -969,15 +969,15 @@ class BackgroundRadar:
         for t in tasks:
             if t.due is None:
                 continue
-            due_str = t.due.astimezone(now_dt.tzinfo).strftime("%d.%m.%Y %H:%M")
+            due_str = t.due.astimezone(now_dt.tzinfo).strftime("%Y-%m-%d %H:%M")
             if overdue_floor <= t.due < now_dt:
                 fp = fingerprint_text(f"md_overdue:{t.path.name}:{t.due.date().isoformat()}", strip_numbers=False)
                 results.append(CandidateProposal(
                     fingerprint=fp,
                     source="markdown_tasks",
-                    title=f"Überfällige Aufgabe: {format_preview_snippet(t.title, max_len=70)}",
-                    reason=f"Aktive Aufgabe in `{t.path.name}` war fällig am {due_str}.",
-                    suggested_action="Im Chat als erledigt markieren oder einen neuen Termin setzen.",
+                    title=f"Overdue task: {format_preview_snippet(t.title, max_len=70)}",
+                    reason=f"Active task in `{t.path.name}` was due on {due_str}.",
+                    suggested_action="Mark it as done in chat or reschedule a new due date.",
                     match_text=f"overdue task {t.title} {t.path.name}",
                 ))
             elif now_dt <= t.due <= upcoming_horizon:
@@ -987,9 +987,9 @@ class BackgroundRadar:
                     results.append(CandidateProposal(
                         fingerprint=fp,
                         source="markdown_tasks",
-                        title=f"Bevorstehender Termin ohne Erinnerung: {format_preview_snippet(t.title, max_len=65)}",
-                        reason=f"Fällig am {due_str} (`{t.path.name}`), aber ohne aktive Erinnerung (`remind_at`/`notify`).",
-                        suggested_action="Soll ich dafür eine rechtzeitige Erinnerung vor dem Termin anlegen?",
+                        title=f"Upcoming task without reminder: {format_preview_snippet(t.title, max_len=65)}",
+                        reason=f"Due on {due_str} (`{t.path.name}`), but has no active reminder (`remind_at`/`notify`).",
+                        suggested_action="Would you like a timely reminder before this deadline?",
                         match_text=f"upcoming task without reminder {t.title} {t.path.name}",
                     ))
 
@@ -1003,16 +1003,16 @@ class BackgroundRadar:
             diff = b.due - a.due
             if timedelta(0) <= diff <= clash_delta and a.due.date() == b.due.date():
                 mins = int(diff.total_seconds() // 60)
-                t_a = a.due.astimezone(now_dt.tzinfo).strftime("%d.%m. %H:%M")
+                t_a = a.due.astimezone(now_dt.tzinfo).strftime("%Y-%m-%d %H:%M")
                 t_b = b.due.astimezone(now_dt.tzinfo).strftime("%H:%M")
                 pair_key = "|".join(sorted([a.path.name, b.path.name]))
                 fp = fingerprint_text(f"md_clash:{pair_key}:{a.due.date().isoformat()}", strip_numbers=False)
                 results.append(CandidateProposal(
                     fingerprint=fp,
                     source="markdown_tasks",
-                    title=f"Möglicher Termin-Konflikt: {format_preview_snippet(a.title, max_len=35)} & {format_preview_snippet(b.title, max_len=35)}",
-                    reason=f"„{a.title}“ ({t_a}) und „{b.title}“ ({t_b}) liegen nur {mins} Min. auseinander.",
-                    suggested_action="Prüfe Puffer/Fahrzeit oder verschiebe einen der beiden Termine.",
+                    title=f"Possible schedule conflict: {format_preview_snippet(a.title, max_len=35)} & {format_preview_snippet(b.title, max_len=35)}",
+                    reason=f"\"{a.title}\" ({t_a}) and \"{b.title}\" ({t_b}) are only {mins} min apart.",
+                    suggested_action="Check travel buffer or move one of the two events.",
                     match_text=f"clash conflict {a.title} {b.title}",
                 ))
 
@@ -1051,9 +1051,9 @@ class BackgroundRadar:
             results.append(CandidateProposal(
                 fingerprint=fp,
                 source=f"mcp:{server}",
-                title=f"Hinweis aus {server} ({tool})",
-                reason=f"Read-only Abruf von `{server}:{tool}` lieferte neue Einträge: {snippet}",
-                suggested_action=f"Prüfe die Details über `{server}` im Chat oder ignoriere den Eintrag.",
+                title=f"Update from {server} ({tool})",
+                reason=f"Read-only check of `{server}:{tool}` returned new entries: {snippet}",
+                suggested_action=f"Review details via `{server}` in chat or dismiss this item.",
                 match_text=f"{server} {tool} {snippet}",
             ))
         return results, errors
@@ -1127,49 +1127,50 @@ def resolve_home_channel_origin(cfg: ProactiveConfig) -> Optional[dict[str, Any]
 
 
 def _format_desktop_card(proposals: list[dict[str, Any]]) -> str:
-    lines = [f"**hermes-proactive Radar ({len(proposals)} offene Hinweise):**"]
+    lines = [f"**hermes-proactive Radar ({len(proposals)} open items):**"]
     for it in proposals:
         lines.append(
             f"- `#{it['id']}` [{it['source']}] **{it['title']}**\n"
-            f"  *Warum:* {it['reason']}\n"
-            f"  *Vorschlag:* {it['suggested_action']}"
+            f"  *Why:* {it['reason']}\n"
+            f"  *Suggested:* {it['suggested_action']}"
         )
-    lines.append("*(Antworte einfach normal im Chat oder nutze `/proact inbox decline <id>` zum dauerhaften Ausblenden.)*")
+    lines.append("*(Reply normally in chat, snooze with `/proact inbox snooze <id> 2h`, or hide permanently with `/proact inbox decline <id>`.)*")
     return "\n".join(lines)
 
 
 def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
     lines = [
-        "[hermes-proactive radar — einmaliger interaktiver App-Hinweis]",
-        "Beantworte zuerst normal die Frage des Nutzers. Hänge ganz am Ende kurz (max. 2–4 Zeilen) "
-        "diese neuen, rein lesend gefundenen Radar-Hinweise an und frage knapp, ob du etwas davon "
-        "übernehmen sollst (damit der Nutzer direkt darauf antworten kann). Führe dafür noch KEINE Schreib-Tools aus:",
+        "[hermes-proactive radar — one-time interactive app note]",
+        "Answer the user's message first in their preferred language. Then append a brief 2–4 line "
+        "summary at the very end listing these new read-only radar findings and ask briefly if they "
+        "want you to act on any of them (so they can reply naturally in the next turn). Do NOT run "
+        "any write or scheduling tools yet:",
     ]
     for it in proposals:
         action = str(it.get("suggested_action") or "").strip()
-        suffix = f" | Vorschlag: {action}" if action else ""
-        lines.append(f"- #{it['id']} ({it['source']}): {it['title']} — Warum: {it['reason']}{suffix}")
+        suffix = f" | Suggested: {action}" if action else ""
+        lines.append(f"- #{it['id']} ({it['source']}): {it['title']} — Why: {it['reason']}{suffix}")
     return "\n".join(lines)
 
 
 def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:
     lines = [
         "[hermes-proactive radar — read-only brief]",
-        "Melde dich kurz, freundlich und prägnant beim Nutzer mit genau diesen neuen Radar-Funden.",
-        "Nenne zu jedem Punkt kurz das „Warum?“ und biete an, bei Bedarf eine Aktion/Erinnerung anzulegen.",
-        "WICHTIG: Führe jetzt KEINE Schreib-, Sende- oder Cronjob-Tools aus — warte auf die Antwort des Nutzers.",
+        "Send a short, friendly, concise message to the user in their preferred language covering only these new radar findings.",
+        "For each item, briefly state the 'Why?' and offer to create a reminder or follow-up if wanted.",
+        "IMPORTANT: Do NOT execute any write, send, or cronjob tools now — wait for the user's reply.",
         "",
     ]
     for it in proposals:
         lines.append(
             f"- #{it['id']} [{it['source']}] {it['title']}\n"
-            f"  Warum: {it['reason']}\n"
-            f"  Vorschlag: {it['suggested_action']}"
+            f"  Why: {it['reason']}\n"
+            f"  Suggested: {it['suggested_action']}"
         )
     lines.append("")
     lines.append(
-        "Hinweis ans Ende setzen (1 Zeile): Antworten mit „ja/mach das“, "
-        "`/proact inbox snooze <id> 2h` zum Verschieben oder `/proact inbox decline <id>` zum dauerhaften Ablehnen."
+        "Append a single footer line: reply \"yes/go ahead\", snooze with "
+        "`/proact inbox snooze <id> 2h`, or permanently decline with `/proact inbox decline <id>`."
     )
     return "\n".join(lines)
 

@@ -24,7 +24,7 @@ pkg = load_plugin_package()
 class FakePluginContext:
     """Minimal stand-in for Hermes PluginContext exercising the real register(ctx) path."""
 
-    def __init__(self, profile_name: str = "ares"):
+    def __init__(self, profile_name: str = "personal"):
         self.profile_name = profile_name
         self.settings: dict = {"mode": "shadow"}
         self.hooks: dict[str, list] = {}
@@ -95,7 +95,7 @@ def _snapshot_tree(root: Path) -> dict[str, str]:
 class TestZeroResidueLifecycle(unittest.TestCase):
     def test_profile_files_byte_identical_after_full_lifecycle_and_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "profile_ares"
+            home = Path(tmp) / "profile_personal"
             (home / "cron").mkdir(parents=True)
 
             # Seed realistic pre-existing profile files
@@ -114,7 +114,7 @@ class TestZeroResidueLifecycle(unittest.TestCase):
             old_home = os.environ.get("HERMES_HOME")
             os.environ["HERMES_HOME"] = str(home)
             try:
-                ctx = FakePluginContext(profile_name="ares")
+                ctx = FakePluginContext(profile_name="personal")
                 pkg.register(ctx)
 
                 # Verify streaming is NOT blocked on interactive chat
@@ -158,12 +158,12 @@ class TestZeroResidueLifecycle(unittest.TestCase):
 
                 # Trigger phantom guard
                 rewritten = transform(
-                    response_text="Ich habe eine Erinnerung für morgen um 08:00 eingerichtet.",
+                    response_text="I have scheduled a reminder for tomorrow at 08:00.",
                     session_id="s-phantom",
                     platform="telegram",
                 )
                 self.assertIsNotNone(rewritten)
-                self.assertIn("kein", rewritten)
+                self.assertIn("No scheduled job", rewritten)
 
                 # Confirm plugin data exists ONLY under plugin-data/hermes-proactive
                 plugin_dir = home / "plugin-data" / "hermes-proactive"
@@ -174,7 +174,7 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 self.assertIn("pre_llm_call", ctx.hooks)
                 pre_llm = ctx.hooks["pre_llm_call"][0][0]
                 self.assertIsNone(pre_llm(session_id="local-z1", user_message="Hallo", platform="desktop"))
-                self.assertIn("Read-Only Radar-Scan", slash("scan"))
+                self.assertIn("Read-Only Radar Scan", slash("scan"))
 
                 # Verify status & doctor & audit commands work
                 self.assertIn("hermes-proactive", slash("status"))

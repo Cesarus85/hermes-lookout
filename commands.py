@@ -1,4 +1,4 @@
-"""Modul 4: In-session slash command (/proactive) and CLI subcommand (hermes proactive),
+"""Module 4: In-session slash command (/proact) and CLI subcommand (hermes proactive),
 including clean zero-residue teardown.
 """
 
@@ -24,8 +24,8 @@ _CLOCK_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 def parse_snooze_until(spec: str, now_dt: datetime) -> Optional[datetime]:
     """Parse a human-friendly snooze duration or keyword into a future local datetime.
 
-    Supported formats: ``30m``, ``2h``, ``1d``, ``abend``/``evening``, ``nachmittag``/``afternoon``,
-    ``morgen``/``tomorrow``, ``woche``/``week``, or ``HH:MM``.
+    Supported formats: ``30m``, ``2h``, ``1d``, ``evening``/``abend``,
+    ``afternoon``/``nachmittag``, ``tomorrow``/``morgen``, ``week``/``woche``, or ``HH:MM``.
     """
     raw = (spec or "").strip().lower()
     if not raw:
@@ -43,19 +43,19 @@ def parse_snooze_until(spec: str, now_dt: datetime) -> Optional[datetime]:
         if unit in {"d", "t"}:
             return now_dt + timedelta(days=min(val, 30))
         return None
-    if raw in {"abend", "heuteabend", "evening"}:
+    if raw in {"evening", "abend", "heuteabend"}:
         target = now_dt.replace(hour=18, minute=0, second=0, microsecond=0)
         if target <= now_dt:
             target = target + timedelta(days=1)
         return target
-    if raw in {"nachmittag", "afternoon"}:
+    if raw in {"afternoon", "nachmittag"}:
         target = now_dt.replace(hour=14, minute=0, second=0, microsecond=0)
         if target <= now_dt:
             target = target + timedelta(days=1)
         return target
-    if raw in {"morgen", "tomorrow"}:
+    if raw in {"tomorrow", "morgen"}:
         return (now_dt + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
-    if raw in {"woche", "week"}:
+    if raw in {"week", "woche"}:
         return now_dt + timedelta(days=7)
     cm = _CLOCK_RE.match(raw)
     if cm:
@@ -112,7 +112,7 @@ class ProactiveController:
         self._native_cards_detector = native_cards_detector
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
 
-    # ── Slash command (/proactive) ────────────────────────────────────────
+    # ── Slash command (/proact) ───────────────────────────────────────────
 
     def handle_slash(self, raw_args: str = "", **_kwargs: Any) -> str:
         tokens = [t for t in (raw_args or "").strip().split() if t]
@@ -126,7 +126,7 @@ class ProactiveController:
 
         if sub == "mode":
             if len(tokens) < 2:
-                return f"Aktueller Modus: `{self._get_config().mode}` (erlaubt: `off | shadow | suggest | full`)"
+                return f"Current mode: `{self._get_config().mode}` (allowed: `off | shadow | suggest | full`)"
             return self._switch_mode(tokens[1].lower())
 
         if sub == "declines":
@@ -153,7 +153,7 @@ class ProactiveController:
         if sub == "notify":
             return self._handle_notify(tokens[1:])
 
-        if sub == "car":
+        if sub in {"car", "api"}:
             return self._handle_car_toggle(tokens[1:])
 
         if sub == "funnel":
@@ -172,133 +172,133 @@ class ProactiveController:
 
     def _switch_mode(self, new_mode: str) -> str:
         if new_mode not in VALID_MODES:
-            return f"Unbekannter Modus `{new_mode}`. Erlaubt: `off`, `shadow`, `suggest`, `full`."
+            return f"Unknown mode `{new_mode}`. Allowed: `off`, `shadow`, `suggest`, `full`."
         self._set_mode(new_mode)
         if new_mode == "off":
             self._on_clear_runtime()
             return (
-                "hermes-proactive ist jetzt im Modus **`off`** (alle Hooks inaktiv, Profil unberührt). "
-                "Für vollständiges Entfernen: `hermes proactive teardown --purge` + `hermes plugins remove hermes-proactive`."
+                "hermes-proactive is now **`off`** (all hooks inactive, profile untouched). "
+                "For full removal: `hermes proactive teardown --purge` + `hermes plugins remove hermes-proactive`."
             )
-        return f"hermes-proactive Modus für Profil `{self._profile_name_provider()}` gesetzt auf: **`{new_mode}`**."
+        return f"hermes-proactive mode for profile `{self._profile_name_provider()}` set to: **`{new_mode}`**."
 
     def _handle_declines(self, args: list[str]) -> str:
         if not args or args[0].lower() == "list":
             rows = self._store.list_declines()
             if not rows:
-                return "Keine aktiven gemerkten Ablehnungen."
-            lines = ["**Gemerkte Ablehnungen:**"]
+                return "No active remembered declines."
+            lines = ["**Remembered Declines:**"]
             for r in rows:
                 lines.append(
                     f"- `#{r['id']}` ({format_timestamp(int(r['created_at']))}, "
-                    f"bis {format_timestamp(int(r['expires_at']))}): {r['summary']}"
+                    f"until {format_timestamp(int(r['expires_at']))}): {r['summary']}"
                 )
             return "\n".join(lines)
         action = args[0].lower()
         if action == "forget" and len(args) >= 2 and args[1].isdigit():
             removed = self._store.forget_decline(int(args[1]))
-            return f"Ablehnung `#{args[1]}` entfernt." if removed else f"Ablehnung `#{args[1]}` nicht gefunden."
+            return f"Decline `#{args[1]}` removed." if removed else f"Decline `#{args[1]}` not found."
         if action == "clear":
             count = self._store.clear_declines()
-            return f"{count} gemerkte Ablehnung(en) gelöscht."
-        return "Nutzung: `/proact declines [list | forget <id> | clear]`"
+            return f"Cleared {count} remembered decline(s)."
+        return "Usage: `/proact declines [list | forget <id> | clear]`"
 
     def _handle_repeats(self, args: list[str]) -> str:
         if not args or args[0].lower() == "list":
             rows = self._store.list_repeat_streaks()
             if not rows:
-                return "Keine gespeicherten Repeat-Streaks."
-            lines = ["**Cron Repeat-Streaks:**"]
+                return "No recorded cron repeat streaks."
+            lines = ["**Cron Repeat Streaks:**"]
             for r in rows:
-                flag = " (Hinweis gesendet)" if r["notice_sent"] else ""
+                flag = " (notice sent)" if r["notice_sent"] else ""
                 lines.append(f"- `{r['job_id']}` ({r['job_name']}): {r['streak_count']}×{flag}")
             return "\n".join(lines)
         if args[0].lower() == "reset":
             job_id = args[1] if len(args) >= 2 else None
             count = self._store.reset_repeat_streak(job_id)
-            return f"Repeat-Streak zurückgesetzt ({count} Eintrag/Einträge)."
-        return "Nutzung: `/proact repeats [list | reset [job_id]]`"
+            return f"Reset repeat streak ({count} entry/entries)."
+        return "Usage: `/proact repeats [list | reset [job_id]]`"
 
     def _handle_budget(self, args: list[str]) -> str:
         day_start = local_day_start_timestamp()
         if args and args[0].lower() == "reset":
             count = self._store.reset_budget_today(day_start)
-            return f"Tagesbudget und geparkte Updates für heute zurückgesetzt ({count} Einträge entfernt)."
+            return f"Reset today's delivery budget and held updates ({count} entry/entries removed)."
         stats = self._store.summary_stats(day_start)
         cfg = self._get_config()
         lines = [
-            f"**Delivery-Budget (Profil `{self._profile_name_provider()}`):**",
-            f"- Limit pro Ziel/Tag: `{cfg.delivery_gate.daily_cap_per_target}`",
-            f"- Quiet Hours: `{cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else 'aus'}`",
-            f"- Aktuell zurückgestellt (held): `{stats['held_deliveries']}`",
-            f"- Abgelaufen (> {cfg.delivery_gate.max_hold_hours}h): `{stats['expired_deliveries']}`",
+            f"**Delivery Budget (profile `{self._profile_name_provider()}`):**",
+            f"- Daily cap per target: `{cfg.delivery_gate.daily_cap_per_target}`",
+            f"- Quiet hours: `{cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else 'off'}`",
+            f"- Currently held: `{stats['held_deliveries']}`",
+            f"- Expired (> {cfg.delivery_gate.max_hold_hours}h): `{stats['expired_deliveries']}`",
         ]
         sent = stats["sent_today_by_target"]
         if sent:
             for target, count in sorted(sent.items()):
-                lines.append(f"- Gesendet heute `{target}`: `{count}/{cfg.delivery_gate.daily_cap_per_target}`")
+                lines.append(f"- Sent today `{target}`: `{count}/{cfg.delivery_gate.daily_cap_per_target}`")
         else:
-            lines.append("- Gesendet heute: `0`")
+            lines.append("- Sent today: `0`")
         return "\n".join(lines)
 
     def _handle_quiet(self, args: list[str]) -> str:
         cfg = self._get_config().delivery_gate
         if not args:
-            cur = cfg.quiet_hours.raw if cfg.quiet_hours else "aus"
+            cur = cfg.quiet_hours.raw if cfg.quiet_hours else "off"
             return (
-                f"Aktuelle Ruhezeiten (Quiet Hours): **`{cur}`**.\n"
-                "Nutzung: `/proact quiet <HH:MM-HH:MM>` (z. B. `23:00-07:00`) oder `/proact quiet off`."
+                f"Current quiet hours: **`{cur}`**.\n"
+                "Usage: `/proact quiet <HH:MM-HH:MM>` (e.g. `23:00-07:00`) or `/proact quiet off`."
             )
         if self._set_quiet_hours is None:
-            return "Quiet-Hours-Konfiguration ist in dieser Laufzeitumgebung nicht verfügbar."
+            return "Quiet hours configuration is not available in this runtime."
         raw = args[0].strip()
         if raw.lower() in {"off", "aus", "none", "disabled"}:
             self._set_quiet_hours("")
-            return "Ruhezeiten (Quiet Hours) wurden **ausgeschaltet** — Meldungen werden rund um die Uhr zugestellt."
+            return "Quiet hours are now **disabled** — notifications will be delivered around the clock."
         parsed = parse_quiet_hours(raw)
         if parsed is None:
             return (
-                f"Ungültiges Zeitfenster `{raw}`. Erwartet wird `HH:MM-HH:MM` (z. B. `22:00-07:30`) oder `off`."
+                f"Invalid time window `{raw}`. Expected `HH:MM-HH:MM` (e.g. `22:00-07:30`) or `off`."
             )
         self._set_quiet_hours(parsed.raw)
         return (
-            f"Ruhezeiten (Quiet Hours) gesetzt auf **`{parsed.raw}`** "
-            "(Funde in diesem Fenster werden geparkt und direkt danach zugestellt)."
+            f"Quiet hours set to **`{parsed.raw}`** "
+            "(findings during this window are parked and delivered promptly once quiet hours end)."
         )
 
     def _handle_radar_toggle(self, args: list[str]) -> str:
         if not args or args[0].lower() not in {"on", "off"}:
             cfg = self._get_config().background_radar
             return (
-                f"Background-Radar: `{'an' if cfg.enabled else 'aus'}` "
-                f"(Quellen: `{', '.join(cfg.sources) or '-'}`, Intervall: `{cfg.interval_hours}h`). "
-                "Nutzung: `/proact radar on|off` oder `/proact scan`."
+                f"Background Radar: `{'on' if cfg.enabled else 'off'}` "
+                f"(sources: `{', '.join(cfg.sources) or '-'}`, interval: `{cfg.interval_hours}h`). "
+                "Usage: `/proact radar on|off` or `/proact scan`."
             )
         if self._set_radar_enabled is None:
-            return "Radar-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
+            return "Radar toggle is not configured in this runtime."
         enabled = args[0].lower() == "on"
         self._set_radar_enabled(enabled)
         return (
-            f"Background-Radar (read-only Idle-Scanner) für Profil `{self._profile_name_provider()}` "
-            f"ist jetzt **`{'an' if enabled else 'aus'}`**."
+            f"Background Radar (read-only idle scanner) for profile `{self._profile_name_provider()}` "
+            f"is now **`{'on' if enabled else 'off'}`**."
         )
 
     def _handle_car_toggle(self, args: list[str]) -> str:
         cfg = self._get_config().background_radar
         if not args or args[0].lower() not in {"on", "off"}:
             return (
-                f"Auto/API-Sessions (`ares-car`) im Background-Radar: `{'an' if cfg.scan_api_sessions else 'aus'}`.\n"
-                "CarPlay bleibt im Auto immer 100 % passiv (keine Cards/Unterbrechungen); bei `an` liest nur "
-                "der Read-Only-Radar laut gedachte Punkte mit und meldet sie später ruhig in Telegram/Desktop.\n"
-                "Nutzung: `/proact car on|off`"
+                f"API/Voice session scanning (e.g. CarPlay / `api_server`) in Background Radar: `{'on' if cfg.scan_api_sessions else 'off'}`.\n"
+                "API/voice surfaces themselves stay 100% passive (zero cards or interruptions); when `on`, "
+                "only the read-only radar scans open commitments from those sessions and surfaces them calmly later.\n"
+                "Usage: `/proact car on|off`"
             )
         if self._set_car_scan is None:
-            return "Car-Scan-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
+            return "API session scan toggle is not configured in this runtime."
         enabled = args[0].lower() == "on"
         self._set_car_scan(enabled)
         return (
-            f"Read-Only Radar-Scan für Auto/API-Sessions (`ares-car`) ist jetzt **`{'an' if enabled else 'aus'}`** "
-            "(CarPlay selbst bleibt weiter komplett unberührt)."
+            f"Read-only radar scanning for API/Voice sessions is now **`{'on' if enabled else 'off'}`** "
+            "(API/voice surfaces themselves remain completely passive)."
         )
 
     def _handle_funnel(self, args: list[str]) -> str:
@@ -307,118 +307,118 @@ class ProactiveController:
         if not args or args[0].lower() == "list":
             if not current:
                 return (
-                    "Kein Multi-Profil-Trichter aktiv (es wird nur dieses Profil gescannt).\n"
-                    "Nutzung: `/proact funnel add <profil>` | `remove <profil>` | `clear` "
-                    "(z. B. `/proact funnel add jarvis` — streng read-only, keine Schreibzugriffe auf andere Profile)."
+                    "No multi-profile funnel active (only this profile is scanned).\n"
+                    "Usage: `/proact funnel add <profile>` | `remove <profile>` | `clear` "
+                    "(e.g. `/proact funnel add work` — strictly read-only, never writes to peer profiles)."
                 )
-            lines = [f"**Multi-Profil-Trichter (read-only → Profil `{self._profile_name_provider()}`):**"]
+            lines = [f"**Multi-Profile Funnel (read-only → profile `{self._profile_name_provider()}`):**"]
             for peer in current:
                 found = self._radar.resolve_peer_ledger_path(peer) if self._radar else None
-                status = "verbunden (`ledger.db` gefunden)" if found else "noch keine `ledger.db` vorhanden"
+                status = "connected (`ledger.db` found)" if found else "no `ledger.db` yet"
                 lines.append(f"- `{peer}` — {status}")
             return "\n".join(lines)
 
         action = args[0].lower()
         if self._set_aggregate_profiles is None:
-            return "Multi-Profil-Trichter-Konfiguration ist in dieser Laufzeit nicht verfügbar."
+            return "Multi-profile funnel configuration is not available in this runtime."
 
         if action == "clear":
             self._set_aggregate_profiles([])
-            return "Multi-Profil-Trichter geleert (nur noch dieses Profil wird gescannt)."
+            return "Cleared multi-profile funnel (only this profile will be scanned)."
 
         if action == "add" and len(args) >= 2:
             peer = args[1].strip()
             if not peer or ".." in peer or peer == self._profile_name_provider():
-                return f"Ungültiger Profilname `{peer}` (darf nicht `..` enthalten oder dieses eigene Profil sein)."
+                return f"Invalid profile name `{peer}` (cannot contain `..` or be the current profile)."
             if peer not in current:
                 current.append(peer)
                 self._set_aggregate_profiles(current)
             return (
-                f"Profil **`{peer}`** zum Read-Only-Trichter hinzugefügt "
-                f"(aktiv: `{', '.join(current)}`). Tipp: Auf `{peer}` einfach `notify` aus lassen, "
-                f"dann meldet zentral nur `{self._profile_name_provider()}`."
+                f"Added profile **`{peer}`** to the read-only triage funnel "
+                f"(active: `{', '.join(current)}`). Tip: leave `notify` off on `{peer}` so "
+                f"only `{self._profile_name_provider()}` sends notifications."
             )
 
         if action == "remove" and len(args) >= 2:
             peer = args[1].strip()
             if peer not in current:
-                return f"Profil `{peer}` war nicht im Trichter."
+                return f"Profile `{peer}` was not in the funnel."
             updated = [p for p in current if p != peer]
             self._set_aggregate_profiles(updated)
-            return f"Profil **`{peer}`** aus dem Trichter entfernt."
+            return f"Removed profile **`{peer}`** from the funnel."
 
-        return "Nutzung: `/proact funnel [list | add <profil> | remove <profil> | clear]`"
+        return "Usage: `/proact funnel [list | add <profile> | remove <profile> | clear]`"
 
     def _handle_notify(self, args: list[str]) -> str:
         cfg = self._get_config().background_radar
         sub = args[0].lower() if args else ""
         if sub == "test":
             if self._radar is None:
-                return "Background-Radar ist nicht initialisiert."
+                return "Background Radar is not initialized."
             _ok, msg = self._radar.send_test_notification()
             return msg
         if sub == "channel":
             if len(args) < 2 or args[1].lower() not in VALID_NOTIFY_CHANNELS:
                 return (
-                    f"Aktueller Notify-Kanal: `{cfg.notify_channel}` "
-                    "(erlaubt: `auto | telegram | desktop | both`)."
+                    f"Current notify channel: `{cfg.notify_channel}` "
+                    "(allowed: `auto | telegram | desktop | both`)."
                 )
             if self._set_notify_channel is None:
-                return "Notify-Kanal-Schalter ist nicht konfiguriert."
+                return "Notify channel setting is not configured."
             val = args[1].lower()
             self._set_notify_channel(val)
-            return f"Radar-Benachrichtigungskanal gesetzt auf: **`{val}`**."
+            return f"Radar notification channel set to: **`{val}`**."
         if sub == "limit":
             if len(args) < 2 or not args[1].isdigit():
-                cur_label = "unbegrenzt" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/Tag"
+                cur_label = "unlimited" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/day"
                 return (
-                    f"Aktuelles Radar-Push-Limit: `{cur_label}` "
-                    "(Nutzung: `/proact notify limit <0..100>`, wobei `0` = unbegrenzt)."
+                    f"Current radar push limit: `{cur_label}` "
+                    "(usage: `/proact notify limit <0..100>`, where `0` = unlimited)."
                 )
             if self._set_notify_limit is None:
-                return "Push-Limit-Schalter ist nicht konfiguriert."
+                return "Push limit setting is not configured."
             val = int(args[1])
             if val < 0 or val > 100:
-                return "Erlaubter Bereich für Push-Limit: `0` (unbegrenzt) bis `100` pro Tag."
+                return "Allowed range for push limit: `0` (unlimited) to `100` per day."
             self._set_notify_limit(val)
-            label = "unbegrenzt" if val == 0 else f"{val}/Tag"
-            return f"Radar-Push-Limit gesetzt auf: **`{label}`**."
+            label = "unlimited" if val == 0 else f"{val}/day"
+            return f"Radar push limit set to: **`{label}`**."
         if sub == "desktop":
             if len(args) < 2 or args[1].lower() not in {"on", "off"}:
-                return f"Desktop-App-Hinweis beim nächsten Chat: `{'an' if cfg.desktop_nudge_on_chat else 'aus'}` (Nutzung: `/proact notify desktop on|off`)."
+                return f"Interactive Desktop/App nudge on next chat: `{'on' if cfg.desktop_nudge_on_chat else 'off'}` (usage: `/proact notify desktop on|off`)."
             if self._set_desktop_nudge is None:
-                return "Desktop-Nudge-Schalter ist nicht konfiguriert."
+                return "Desktop nudge setting is not configured."
             enabled = args[1].lower() == "on"
             self._set_desktop_nudge(enabled)
-            return f"Desktop-App-Hinweis für offene Radar-Funde ist jetzt **`{'an' if enabled else 'aus'}`**."
+            return f"Interactive Desktop/App nudge for open radar findings is now **`{'on' if enabled else 'off'}`**."
         if sub not in {"on", "off"}:
             target = self._radar.resolve_notify_target() if self._radar else None
-            target_str = f"{target['platform']}" if target else "nicht erkannt"
-            perm = "erlaubt" if self._gateway_injection_allowed() else "noch nicht freigegeben"
-            limit_label = "unbegrenzt" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/Tag"
+            target_str = f"{target['platform']}" if target else "not detected"
+            perm = "granted" if self._gateway_injection_allowed() else "not granted yet"
+            limit_label = "unlimited" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/day"
             return (
-                f"Aktive Radar-Benachrichtigungen: `{'an' if cfg.notify_via_gateway else 'aus'}` "
-                f"(Kanal: `{cfg.notify_channel}`, Home-Channel: `{target_str}`, "
-                f"Desktop-Hinweis: `{'an' if cfg.desktop_nudge_on_chat else 'aus'}`, "
-                f"Limit: `{limit_label}`, Gateway-Recht: `{perm}`).\n"
-                "Nutzung: `/proact notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off>`"
+                f"Active radar notifications: `{'on' if cfg.notify_via_gateway else 'off'}` "
+                f"(channel: `{cfg.notify_channel}`, home channel: `{target_str}`, "
+                f"desktop nudge: `{'on' if cfg.desktop_nudge_on_chat else 'off'}`, "
+                f"limit: `{limit_label}`, gateway permission: `{perm}`).\n"
+                "Usage: `/proact notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off>`"
             )
         if self._set_notify_enabled is None:
-            return "Notify-Schalter ist in dieser Laufzeitumgebung nicht konfiguriert."
+            return "Notify toggle is not configured in this runtime."
         enabled = sub == "on"
         self._set_notify_enabled(enabled)
         if not enabled:
-            return f"Aktive Radar-Benachrichtigungen für Profil `{self._profile_name_provider()}` sind jetzt **`aus`** (Funde bleiben still in `/proact inbox`)."
+            return f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`off`** (findings stay quietly in `/proact inbox`)."
         if not self._gateway_injection_allowed():
             return (
-                f"Aktive Radar-Benachrichtigungen sind jetzt **`an`** — damit Hermes proaktiv in deinen Chat schreiben darf, "
-                "muss einmalig in `config.yaml` unter `plugins.entries.hermes-proactive` das Recht "
-                "`allow_gateway_injection: true` gesetzt sein."
+                "Active radar notifications are now **`on`** — to allow Hermes to proactively message your chat, "
+                "set `allow_gateway_injection: true` once under `plugins.entries.hermes-proactive` in `config.yaml`."
             )
+        limit_str = "unlimited" if cfg.max_pushes_per_day == 0 else f"max {cfg.max_pushes_per_day}/day"
         return (
-            f"Aktive Radar-Benachrichtigungen für Profil `{self._profile_name_provider()}` sind jetzt **`an`** "
-            f"(Kanal: `{cfg.notify_channel}`, max. `{cfg.max_pushes_per_day}/Tag`, außerhalb der Ruhezeiten). "
-            "Teste optional mit `/proact notify test`."
+            f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`on`** "
+            f"(channel: `{cfg.notify_channel}`, {limit_str}, respecting quiet hours). "
+            "Run `/proact notify test` to verify delivery."
         )
 
     def _handle_inbox(self, args: list[str]) -> str:
@@ -427,59 +427,59 @@ class ProactiveController:
         action = args[0].lower()
         if action == "clear":
             count = self._store.clear_open_proposals()
-            return f"{count} offene(r) Inbox-Vorschlag/Vorschläge geleert (gemerkte Ablehnungen bleiben erhalten)."
+            return f"Cleared {count} open inbox proposal(s) (remembered declines are preserved)."
         if action == "ttl":
             cfg_days = int(self._get_config().background_radar.proposal_expire_days)
             if len(args) < 2:
-                cur = "aus" if cfg_days <= 0 else f"{cfg_days} Tage"
+                cur = "off" if cfg_days <= 0 else f"{cfg_days} days"
                 return (
-                    f"Automatischer Inbox-Ablauf (TTL): **`{cur}`** "
-                    "(Nutzung: `/proact inbox ttl <1..365>` oder `/proact inbox ttl off`)."
+                    f"Automatic inbox expiration (TTL): **`{cur}`** "
+                    "(usage: `/proact inbox ttl <1..365>` or `/proact inbox ttl off`)."
                 )
             if self._set_proposal_expire_days is None:
-                return "Inbox-TTL-Konfiguration ist in dieser Laufzeitumgebung nicht verfügbar."
+                return "Inbox TTL configuration is not available in this runtime."
             raw = args[1].strip().lower()
             if raw in {"off", "aus", "0", "none"}:
                 self._set_proposal_expire_days(0)
-                return "Automatischer Inbox-Ablauf (TTL) wurde **ausgeschaltet**."
+                return "Automatic inbox expiration (TTL) is now **disabled**."
             if not raw.isdigit() or not (1 <= int(raw) <= 365):
-                return "Bitte gib eine Zahl zwischen `1` und `365` Tagen an (oder `off`)."
+                return "Please provide a number of days between `1` and `365` (or `off`)."
             days = int(raw)
             self._set_proposal_expire_days(days)
             expired_now = self._store.expire_stale_proposals(
                 max_age_days=days,
                 now_ts=int(self._now_provider().timestamp()),
             )
-            extra = f" ({expired_now} abgelaufene(r) Eintrag/Einträge direkt bereinigt)" if expired_now else ""
-            return f"Automatischer Inbox-Ablauf (TTL) gesetzt auf **`{days} Tage`**{extra}."
+            extra = f" (cleaned up {expired_now} expired item(s) immediately)" if expired_now else ""
+            return f"Automatic inbox expiration (TTL) set to **`{days} days`**{extra}."
         if action == "snooze":
             if len(args) < 3 or not args[1].isdigit():
                 return (
-                    "Nutzung: `/proact inbox snooze <id> <30m|2h|1d|abend|morgen|HH:MM>` "
-                    "(z. B. `/proact inbox snooze 12 2h` oder `/proact inbox snooze 12 morgen`)."
+                    "Usage: `/proact inbox snooze <id> <30m|2h|1d|evening|tomorrow|HH:MM>` "
+                    "(e.g. `/proact inbox snooze 12 2h` or `/proact inbox snooze 12 tomorrow`)."
                 )
             pid = int(args[1])
             now_dt = self._now_provider()
             until_dt = parse_snooze_until(args[2], now_dt)
             if until_dt is None:
                 return (
-                    f"Ungültige Snooze-Angabe `{args[2]}`. "
-                    "Erlaubt: `30m`, `2h`, `1d`, `abend`, `nachmittag`, `morgen`, `woche` oder `HH:MM`."
+                    f"Invalid snooze duration `{args[2]}`. "
+                    "Allowed: `30m`, `2h`, `1d`, `afternoon`, `evening`, `tomorrow`, `week`, or `HH:MM`."
                 )
             until_ts = int(until_dt.timestamp())
             updated = self._store.snooze_proposal(pid, until_ts=until_ts, now_ts=int(now_dt.timestamp()))
             if updated is None:
-                return f"Offener Vorschlag `#{pid}` nicht gefunden."
+                return f"Open proposal `#{pid}` not found."
             return (
-                f"Vorschlag `#{pid}` (**{updated['title']}**) bis **{format_timestamp(until_ts)}** verschoben — "
-                "wird danach automatisch wieder gemeldet."
+                f"Snoozed proposal `#{pid}` (**{updated['title']}**) until **{format_timestamp(until_ts)}** — "
+                "it will automatically resurface once the snooze expires."
             )
         if action in {"accept", "dismiss", "decline"} and len(args) >= 2 and args[1].isdigit():
             pid = int(args[1])
             state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
             updated = self._store.set_proposal_state(pid, state_map[action])
             if updated is None:
-                return f"Vorschlag `#{pid}` nicht gefunden."
+                return f"Proposal `#{pid}` not found."
             if action == "decline":
                 cfg = self._get_config()
                 self._store.record_decline(
@@ -491,14 +491,14 @@ class ProactiveController:
                     expire_days=cfg.conversation_guard.decline_expire_days,
                     reason="inbox_declined",
                 )
-                return f"Vorschlag `#{pid}` dauerhaft abgelehnt und in `/proact declines` gemerkt."
+                return f"Proposal `#{pid}` permanently declined and saved in `/proact declines`."
             if action == "dismiss":
-                return f"Vorschlag `#{pid}` ausgeblendet."
+                return f"Proposal `#{pid}` dismissed."
             return (
-                f"Vorschlag `#{pid}` als angenommen markiert: **{updated['title']}**\n"
-                f"Empfohlener nächster Schritt: {updated['suggested_action']}"
+                f"Proposal `#{pid}` marked as accepted: **{updated['title']}**\n"
+                f"Recommended next step: {updated['suggested_action']}"
             )
-        return "Nutzung: `/proact inbox [list | accept <id> | snooze <id> <2h|morgen> | dismiss <id> | decline <id> | ttl <tage|off> | clear]`"
+        return "Usage: `/proact inbox [list | accept <id> | snooze <id> <2h|tomorrow> | dismiss <id> | decline <id> | ttl <days|off> | clear]`"
 
     def format_inbox(self) -> str:
         now_ts = int(self._now_provider().timestamp())
@@ -507,43 +507,43 @@ class ProactiveController:
             self._store.expire_stale_proposals(max_age_days=ttl_days, now_ts=now_ts)
         items = self._store.list_proposals(state="open", limit=20)
         if not items:
-            return "Keine offenen Vorschläge in der Inbox. Starte bei Bedarf einen Read-Only-Scan mit `/proact scan`."
-        lines = [f"**Proactive Inbox ({len(items)} offen):**"]
+            return "No open proposals in the inbox. Run `/proact scan` to trigger a read-only scan on demand."
+        lines = [f"**Proactive Inbox ({len(items)} open):**"]
         for it in items:
             ts = format_timestamp(int(it["created_at"]))
             snooze_ts = it.get("snooze_until")
             snooze_tag = (
-                f" *(gesnoozed bis {format_timestamp(int(snooze_ts))})*"
+                f" *(snoozed until {format_timestamp(int(snooze_ts))})*"
                 if snooze_ts and int(snooze_ts) > now_ts
                 else ""
             )
             lines.append(
                 f"- `#{it['id']}` [{it['source']}, {ts}] **{it['title']}**{snooze_tag}\n"
-                f"  - *Warum:* {it['reason']}\n"
-                f"  - *Vorschlag:* {it['suggested_action']}"
+                f"  - *Why:* {it['reason']}\n"
+                f"  - *Suggested:* {it['suggested_action']}"
             )
         lines.append(
-            "Aktionen: `/proact inbox accept <id>` | `snooze <id> <30m|2h|1d|abend|morgen>` | `dismiss <id>` | `decline <id>`"
+            "Actions: `/proact inbox accept <id>` | `snooze <id> <30m|2h|1d|evening|tomorrow>` | `dismiss <id>` | `decline <id>`"
         )
         return "\n".join(lines)
 
     def run_scan_command(self) -> str:
         if self._radar is None:
-            return "Background-Radar ist nicht initialisiert."
+            return "Background Radar is not initialized."
         report = self._radar.run_scan(force=True)
         cleanup_parts: list[str] = []
         if report.resolved_count:
-            cleanup_parts.append(f"Auto-erledigt: `{report.resolved_count}`")
+            cleanup_parts.append(f"Auto-resolved: `{report.resolved_count}`")
         if report.expired_count:
-            cleanup_parts.append(f"Abgelaufen (TTL): `{report.expired_count}`")
+            cleanup_parts.append(f"Expired (TTL): `{report.expired_count}`")
         cleanup_suffix = (" | " + " | ".join(cleanup_parts)) if cleanup_parts else ""
         lines = [
-            f"**Read-Only Radar-Scan abgeschlossen** (Quellen: `{', '.join(report.scanned_sources) or 'keine'}`)",
-            f"- Neue Vorschläge: `{len(report.created_ids)}` | Übersprungen (Duplikat): `{report.skipped_duplicates}` "
-            f"| Übersprungen (Declined): `{report.skipped_declined}`{cleanup_suffix}",
+            f"**Read-Only Radar Scan complete** (sources: `{', '.join(report.scanned_sources) or 'none'}`)",
+            f"- New proposals: `{len(report.created_ids)}` | Skipped (duplicate): `{report.skipped_duplicates}` "
+            f"| Skipped (declined): `{report.skipped_declined}`{cleanup_suffix}",
         ]
         if report.errors:
-            lines.append("- Hinweise: " + "; ".join(report.errors))
+            lines.append("- Notes: " + "; ".join(report.errors))
         if report.created_ids:
             lines.append("")
             lines.append(self.format_inbox())
@@ -554,37 +554,37 @@ class ProactiveController:
     def format_status(self) -> str:
         cfg = self._get_config()
         stats = self._store.summary_stats(local_day_start_timestamp())
-        qh = cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else "aus"
+        qh = cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else "off"
         radar_sources = ", ".join(cfg.background_radar.sources) or "-"
         funnel_part = (
-            f", Trichter=[{', '.join(cfg.background_radar.aggregate_profiles)}]"
+            f", funnel=[{', '.join(cfg.background_radar.aggregate_profiles)}]"
             if cfg.background_radar.aggregate_profiles
             else ""
         )
+        ttl_label = "off" if cfg.background_radar.proposal_expire_days <= 0 else f"{cfg.background_radar.proposal_expire_days}d"
         return "\n".join([
-            f"**hermes-proactive** (Profil `{self._profile_name_provider()}`)",
-            f"- Modus: `{cfg.mode}`",
-            f"- Gesprächs-Guard: `{'an' if cfg.conversation_guard.enabled else 'aus'}` "
-            f"(Guidance={cfg.conversation_guard.inject_guidance}, "
-            f"PhantomGuard={cfg.conversation_guard.phantom_claim_guard})",
-            f"- Delivery-Gate (Agent-Cron): `{'an' if cfg.delivery_gate.enabled else 'aus'}` "
-            f"(Cap={cfg.delivery_gate.daily_cap_per_target}/Tag, Quiet={qh}, Repeat={cfg.delivery_gate.repeat_threshold}×)",
-            f"- Background-Radar (read-only): `{'an' if cfg.background_radar.enabled else 'aus'}` "
-            f"(Quellen={radar_sources}{funnel_part}, Auto/API={'an' if cfg.background_radar.scan_api_sessions else 'aus'}, "
-            f"Intervall={cfg.background_radar.interval_hours}h, "
-            f"Inbox-TTL={'aus' if cfg.background_radar.proposal_expire_days <= 0 else f'{cfg.background_radar.proposal_expire_days}d'}, "
-            f"Aktiv-Push={'an' if cfg.background_radar.notify_via_gateway else 'aus'}/{cfg.background_radar.notify_channel}, "
-            f"Desktop-Hinweis={'an' if cfg.background_radar.desktop_nudge_on_chat else 'aus'})",
-            f"- Inbox offen: `{stats['open_proposals']}` | Gemerkte Ablehnungen: `{stats['active_declines']}` "
-            f"| Zurückgestellt: `{stats['held_deliveries']}` | Repeat-Streaks (≥2): `{stats['active_repeat_streaks']}`",
-            f"- Auditierte Nutzer-Jobs: `{stats['tracked_created_jobs']}`",
+            f"**hermes-proactive** (profile `{self._profile_name_provider()}`)",
+            f"- Mode: `{cfg.mode}`",
+            f"- Conversation Guard: `{'on' if cfg.conversation_guard.enabled else 'off'}` "
+            f"(guidance={cfg.conversation_guard.inject_guidance}, "
+            f"phantom_guard={cfg.conversation_guard.phantom_claim_guard})",
+            f"- Delivery Gate (agent cron): `{'on' if cfg.delivery_gate.enabled else 'off'}` "
+            f"(cap={cfg.delivery_gate.daily_cap_per_target}/day, quiet={qh}, repeat={cfg.delivery_gate.repeat_threshold}×)",
+            f"- Background Radar (read-only): `{'on' if cfg.background_radar.enabled else 'off'}` "
+            f"(sources={radar_sources}{funnel_part}, api_sessions={'on' if cfg.background_radar.scan_api_sessions else 'off'}, "
+            f"interval={cfg.background_radar.interval_hours}h, inbox_ttl={ttl_label}, "
+            f"push={'on' if cfg.background_radar.notify_via_gateway else 'off'}/{cfg.background_radar.notify_channel}, "
+            f"desktop_nudge={'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'})",
+            f"- Open inbox items: `{stats['open_proposals']}` | Remembered declines: `{stats['active_declines']}` "
+            f"| Held deliveries: `{stats['held_deliveries']}` | Repeat streaks (≥2): `{stats['active_repeat_streaks']}`",
+            f"- Audited user jobs: `{stats['tracked_created_jobs']}`",
         ])
 
     def format_audit(self, *, limit: int = 15) -> str:
         events = self._store.list_shadow_events(limit=limit)
         if not events:
-            return "Noch keine Shadow-/Audit-Einträge vorhanden."
-        lines = [f"**Letzte {len(events)} Shadow-/Audit-Einträge:**"]
+            return "No shadow/audit entries recorded yet."
+        lines = [f"**Last {len(events)} Shadow/Audit Entries:**"]
         for ev in events:
             ts = format_timestamp(int(ev["created_at"]))
             lines.append(f"- `{ts}` [{ev['kind']}] {ev['summary']}")
@@ -599,17 +599,19 @@ class ProactiveController:
         target_desc = f"{target['platform']}" if target else "none"
         gw_perm = "allowed" if self._gateway_injection_allowed() else "not granted (set allow_gateway_injection: true)"
         desktop_sid = self._radar.active_desktop_session_id() if self._radar else None
+        ttl_label = "off" if cfg.background_radar.proposal_expire_days <= 0 else f"{cfg.background_radar.proposal_expire_days}d"
         lines = [
-            f"hermes-proactive doctor (Profil: {self._profile_name_provider()})",
+            f"hermes-proactive doctor (profile: {self._profile_name_provider()})",
             f"  mode:                   {cfg.mode}",
             f"  data_dir:               {data_dir} (isolated plugin-data)",
             f"  native_schedule_cards:  {'detected (PR #158289)' if native_cards else 'not present (using plugin approval fallback)'}",
             f"  radar_vaults_readonly:  {', '.join(vaults) if vaults else 'none'}",
-            f"  scan_api_sessions:      {'on (ares-car read-only)' if cfg.background_radar.scan_api_sessions else 'off'}",
+            f"  scan_api_sessions:      {'on (read-only)' if cfg.background_radar.scan_api_sessions else 'off'}",
+            f"  inbox_auto_ttl:         {ttl_label}",
             f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (channel={cfg.background_radar.notify_channel}, target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
             f"  desktop_on_chat_nudge:  {'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'} (active_desktop_session={'yes' if desktop_sid else 'none'})",
             f"  gateway_injection:      {gw_perm}",
-            f"  api_server_surface:     passive by design (zero cards/nudges in CarPlay)",
+            f"  api_server_surface:     passive by design (zero cards/nudges on voice/API surfaces)",
             f"  no_agent_cron_coverage: awaiting upstream Step 6 hooks (#57971 / #74546); agent-backed cron runs covered",
             f"  foreign_files_mutated:  none (SOUL.md, MEMORY.md, cron/jobs.json untouched)",
         ]
@@ -630,51 +632,51 @@ class ProactiveController:
         self._on_clear_runtime()
         self._store.close()
 
-        lines = [f"Teardown für Profil `{self._profile_name_provider()}`:"]
+        lines = [f"Teardown for profile `{self._profile_name_provider()}`:"]
         if created_jobs:
             lines.append(
-                f"- Hinweis: Während der Laufzeit wurden {len(created_jobs)} nutzerbestätigte Cronjob(s) protokolliert "
-                "(cron/jobs.json bleibt unangetastet; bei Bedarf manuell per `hermes cron remove <id>` entfernen):"
+                f"- Note: {len(created_jobs)} user-approved cron job(s) were logged during runtime "
+                "(cron/jobs.json stays untouched; remove manually via `hermes cron remove <id>` if desired):"
             )
             for j in created_jobs:
                 lines.append(f"  - {j['job_id']} | {j['name']} ({j['schedule']})")
         else:
-            lines.append("- Keine während der Laufzeit angelegten Cronjobs protokolliert.")
+            lines.append("- No user-created cron jobs recorded during runtime.")
 
         if purge:
             removed = self._store.purge_data_dir()
             if removed:
-                lines.append("- Isoliertes Datenverzeichnis `plugin-data/hermes-proactive/` vollständig gelöscht.")
+                lines.append("- Isolated data directory `plugin-data/hermes-proactive/` deleted completely.")
             else:
-                lines.append("- Datenverzeichnis `plugin-data/hermes-proactive/` war bereits nicht vorhanden.")
+                lines.append("- Data directory `plugin-data/hermes-proactive/` was already absent.")
         else:
             lines.append(
-                "- Datenverzeichnis belassen (nutze `--purge`, um `plugin-data/hermes-proactive/` restlos zu löschen)."
+                "- Data directory kept (pass `--purge` to delete `plugin-data/hermes-proactive/` completely)."
             )
 
         lines.append(
-            "- Nächste Schritte für spurloses Entfernen: "
-            "`hermes plugins disable hermes-proactive` oder `hermes plugins remove hermes-proactive`."
+            "- Next steps for zero-residue removal: "
+            "`hermes plugins disable hermes-proactive` or `hermes plugins remove hermes-proactive`."
         )
         return "\n".join(lines)
 
     def _format_help(self) -> str:
         return "\n".join([
-            "**`/proact` Befehle:**",
-            "- `/proact status` — aktueller Status & Zähler",
-            "- `/proact mode <off|shadow|suggest|full>` — Modus umschalten",
-            "- `/proact inbox [list|accept <id>|snooze <id> <2h|morgen>|dismiss <id>|decline <id>|ttl <tage|off>]` — Radar-Vorschläge",
-            "- `/proact quiet [HH:MM-HH:MM|off]` — Ruhezeiten (Quiet Hours) live anpassen",
-            "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
-            "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",
-            "- `/proact notify <on|off|test|channel|limit|desktop>` — aktives Anstupsen (Telegram & App)",
-            "- `/proact car <on|off>` — Auto/API-Sessions (`ares-car`) lesend im Radar mitscannen",
-            "- `/proact funnel [list|add <profil>|remove <profil>|clear]` — Multi-Profil-Trichter (read-only)",
-            "- `/proact declines [list|forget <id>|clear]` — gemerkte Ablehnungen",
-            "- `/proact repeats [list|reset [job_id]]` — Cron Repeat-Streaks",
-            "- `/proact budget [reset]` — Tagesbudget & zurückgestellte Updates",
-            "- `/proact audit [N]` — letzte Shadow-Einträge",
-            "- `/proact doctor` — Diagnose & Core-Seams",
+            "**`/proact` Commands:**",
+            "- `/proact status` — current status, counters & active settings",
+            "- `/proact mode <off|shadow|suggest|full>` — switch operating mode",
+            "- `/proact inbox [list|accept <id>|snooze <id> <2h|tomorrow>|dismiss <id>|decline <id>|ttl <days|off>|clear]` — manage radar proposals",
+            "- `/proact quiet [HH:MM-HH:MM|off]` — view or change quiet hours live",
+            "- `/proact scan` — run a read-only radar scan immediately",
+            "- `/proact radar <on|off>` — toggle periodic idle radar scanner",
+            "- `/proact notify <on|off|test|channel|limit|desktop>` — configure proactive notifications",
+            "- `/proact car <on|off>` — toggle read-only scanning of API/voice sessions",
+            "- `/proact funnel [list|add <profile>|remove <profile>|clear]` — read-only multi-profile triage funnel",
+            "- `/proact declines [list|forget <id>|clear]` — inspect or clear remembered declines",
+            "- `/proact repeats [list|reset [job_id]]` — inspect or reset cron repeat streaks",
+            "- `/proact budget [reset]` — view or reset daily delivery budget & held updates",
+            "- `/proact audit [N]` — show recent shadow/audit log entries",
+            "- `/proact doctor` — run diagnostics & inspect active seams",
         ])
 
     # ── CLI subcommand (hermes proactive ...) ─────────────────────────────
@@ -683,16 +685,16 @@ class ProactiveController:
         sub = parser.add_subparsers(dest="proactive_cmd")
         sub.add_parser("status", help="Show current hermes-proactive status")
         sub.add_parser("doctor", help="Check active seams, isolation, and configuration")
-        p_inbox = sub.add_parser("inbox", help="Manage read-only background radar proposals (list | accept | snooze | dismiss | decline | clear)")
+        p_inbox = sub.add_parser("inbox", help="Manage read-only background radar proposals (list | accept | snooze | dismiss | decline | ttl | clear)")
         p_inbox.add_argument("args", nargs="*")
         p_quiet = sub.add_parser("quiet", help="Show or update quiet hours (HH:MM-HH:MM | off)")
         p_quiet.add_argument("args", nargs="*")
         sub.add_parser("scan", help="Run a read-only background radar scan immediately")
         p_radar = sub.add_parser("radar", help="Toggle periodic read-only idle scanner (on | off)")
         p_radar.add_argument("state", choices=["on", "off"])
-        p_notify = sub.add_parser("notify", help="Control active notifications (on | off | test | channel | desktop)")
+        p_notify = sub.add_parser("notify", help="Control active notifications (on | off | test | channel | limit | desktop)")
         p_notify.add_argument("args", nargs="+")
-        p_car = sub.add_parser("car", help="Toggle read-only radar scanning of Auto/API (ares-car) sessions (on | off)")
+        p_car = sub.add_parser("car", help="Toggle read-only radar scanning of API/voice sessions (on | off)")
         p_car.add_argument("state", choices=["on", "off"])
         p_funnel = sub.add_parser("funnel", help="Manage read-only multi-profile triage funnel (list | add | remove | clear)")
         p_funnel.add_argument("args", nargs="*")

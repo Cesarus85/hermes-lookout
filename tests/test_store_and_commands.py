@@ -95,7 +95,7 @@ class TestStoreAndCommands(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(mode_holder),
             set_mode=lambda m: mode_holder.__setitem__("mode", m),
-            profile_name_provider=lambda: "jarvis",
+            profile_name_provider=lambda: "work",
             on_clear_runtime=lambda: cleared.__setitem__("count", cleared["count"] + 1),
             native_cards_detector=lambda: False,
         )
@@ -108,15 +108,15 @@ class TestStoreAndCommands(unittest.TestCase):
             summary="Stock watch",
         )
         self.assertIn("Stock watch", ctrl.handle_slash("declines list"))
-        self.assertIn("entfernt", ctrl.handle_slash(f"declines forget {did}"))
-        self.assertIn("Keine aktiven", ctrl.handle_slash("declines list"))
+        self.assertIn("removed", ctrl.handle_slash(f"declines forget {did}"))
+        self.assertIn("No active", ctrl.handle_slash("declines list"))
 
         self.store.record_repeat_observation(job_id="j1", job_name="Watch", fingerprint="fp1", threshold=3)
         self.assertIn("j1", ctrl.handle_slash("repeats list"))
-        self.assertIn("zurückgesetzt", ctrl.handle_slash("repeats reset j1"))
+        self.assertIn("Reset repeat streak", ctrl.handle_slash("repeats reset j1"))
 
-        self.assertIn("Delivery-Budget", ctrl.handle_slash("budget"))
-        self.assertIn("zurückgesetzt", ctrl.handle_slash("budget reset"))
+        self.assertIn("Delivery Budget", ctrl.handle_slash("budget"))
+        self.assertIn("Reset today's delivery budget", ctrl.handle_slash("budget reset"))
 
         self.assertIn("off", ctrl.handle_slash("off"))
         self.assertEqual(mode_holder["mode"], "off")

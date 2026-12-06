@@ -1164,6 +1164,25 @@ def format_timestamp(ts: int) -> str:
 
 
 _PROPOSAL_PREFIXES = (
+    # English prefixes
+    "vip mail:",
+    "vip mail ",
+    "important mail:",
+    "important mail ",
+    "mail ↔ calendar check:",
+    "mail calendar check ",
+    "upcoming event soon:",
+    "upcoming event soon ",
+    "schedule overlap:",
+    "tight schedule buffer:",
+    "open item from chat:",
+    "open item from api/voice:",
+    "overdue task:",
+    "upcoming task without reminder:",
+    "possible schedule conflict:",
+    "overdue cron job:",
+    "failed cron job:",
+    # Legacy German prefixes (kept for smooth dedup with existing records)
     "vip-mail:",
     "vip-mail ",
     "wichtige mail:",

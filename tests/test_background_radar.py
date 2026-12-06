@@ -141,9 +141,9 @@ class TestBackgroundRadar(unittest.TestCase):
 
         proposals = self.store.list_proposals(state="open")
         titles = [p["title"] for p in proposals]
-        self.assertTrue(any("Fehlgeschlagener Cronjob: OAuth Check" in t for t in titles))
-        self.assertTrue(any("Ungated Agent-Watcher: Slack Poller" in t for t in titles))
-        self.assertTrue(any("Breite Zustellung" in t and "Slack Poller" in t for t in titles))
+        self.assertTrue(any("Failed cron job: OAuth Check" in t for t in titles))
+        self.assertTrue(any("Ungated agent watcher: Slack Poller" in t for t in titles))
+        self.assertTrue(any("Broadcast delivery" in t and "Slack Poller" in t for t in titles))
         self.assertTrue(any("Steuererklärung" in t for t in titles))
         self.assertTrue(any("calendar (list_upcoming)" in t for t in titles))
         # Opt-out, third-party, covered job, and api_server must NOT appear!
@@ -171,17 +171,17 @@ class TestBackgroundRadar(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             set_mode=lambda m: self.cfg_dict.__setitem__("mode", m),
-            profile_name_provider=lambda: "ares",
+            profile_name_provider=lambda: "personal",
             on_clear_runtime=lambda: None,
             radar=self.radar,
             set_radar_enabled=lambda val: self.cfg_dict["background_radar"].__setitem__("enabled", val),
         )
         out = ctrl.handle_slash(f"inbox decline {target['id']}")
-        self.assertIn("dauerhaft abgelehnt", out)
+        self.assertIn("permanently declined", out)
         self.assertEqual(len(self.store.list_declines()), 1)
 
     def test_length_invariant_decline_matching_catches_short_reproposal(self):
-        # Mirrors the exact real-world Ares test: verbose declined prompt vs. short re-proposal!
+        # Mirrors real-world verbose declined prompt vs. short re-proposal!
         self.store.record_decline(
             fingerprint="fp-verbose-1",
             target_key="desktop:telegram",
@@ -283,44 +283,44 @@ class TestBackgroundRadar(unittest.TestCase):
             json.dumps({"vault_path": str(vault)}),
             encoding="utf-8",
         )
-        # 1. Overdue active task for Stefan
+        # 1. Overdue active task for Alex
         (vault / "30 Alltag" / "steuer.md").write_text(
-            "---\ntitle: Steuer abgeben\nstatus: active\ndue: '2026-12-01T10:00:00+00:00'\nassigned_to:\n- stefan\n---\n",
+            "---\ntitle: File tax return\nstatus: active\ndue: '2026-12-01T10:00:00+00:00'\nassigned_to:\n- alex\n---\n",
             encoding="utf-8",
         )
         # 2. Upcoming task WITHOUT remind_at (14:00 today)
         (vault / "30 Alltag" / "arzt.md").write_text(
-            "---\ntitle: Zahnarzt\nstatus: active\ndue: '2026-12-02T14:00:00+00:00'\nassigned_to:\n- stefan\n---\n",
+            "---\ntitle: Dentist\nstatus: active\ndue: '2026-12-02T14:00:00+00:00'\nassigned_to:\n- alex\n---\n",
             encoding="utf-8",
         )
-        # 3. Upcoming task WITH remind_at (14:30 today -> clashes with Zahnarzt by 30m!)
+        # 3. Upcoming task WITH remind_at (14:30 today -> clashes with Dentist by 30m!)
         (vault / "30 Alltag" / "schule.md").write_text(
-            "---\ntitle: Elternabend\nstatus: active\ndue: '2026-12-02T14:30:00+00:00'\nremind_at: '2026-12-02T13:30:00+00:00'\nnotify: true\nassigned_to:\n- stefan\n---\n",
+            "---\ntitle: Parent Night\nstatus: active\ndue: '2026-12-02T14:30:00+00:00'\nremind_at: '2026-12-02T13:30:00+00:00'\nnotify: true\nassigned_to:\n- alex\n---\n",
             encoding="utf-8",
         )
         # 4. Task assigned to someone else -> filtered out by assignee_filter
-        (vault / "30 Alltag" / "sophia.md").write_text(
-            "---\ntitle: Mathe Hausaufgaben\nstatus: active\ndue: '2026-12-01T09:00:00+00:00'\nassigned_to:\n- sophia\n---\n",
+        (vault / "30 Alltag" / "sam.md").write_text(
+            "---\ntitle: Math Homework\nstatus: active\ndue: '2026-12-01T09:00:00+00:00'\nassigned_to:\n- sam\n---\n",
             encoding="utf-8",
         )
         # 5. Completed task -> ignored
         (vault / "30 Alltag" / "done.md").write_text(
-            "---\ntitle: Alt erledigt\nstatus: done\ndue: '2026-12-01T08:00:00+00:00'\n---\n",
+            "---\ntitle: Already Finished\nstatus: done\ndue: '2026-12-01T08:00:00+00:00'\n---\n",
             encoding="utf-8",
         )
 
         self.cfg_dict["background_radar"]["sources"] = ["markdown_tasks"]
-        self.cfg_dict["background_radar"]["assignee_filter"] = ["stefan"]
+        self.cfg_dict["background_radar"]["assignee_filter"] = ["alex"]
         report = self.radar.run_scan()
         self.assertEqual(report.scanned_sources, ("markdown_tasks",))
 
         titles = [p["title"] for p in self.store.list_proposals(state="open")]
-        self.assertTrue(any("Überfällige Aufgabe: Steuer abgeben" in t for t in titles))
-        self.assertTrue(any("Bevorstehender Termin ohne Erinnerung: Zahnarzt" in t for t in titles))
-        self.assertTrue(any("Termin-Konflikt" in t and "Zahnarzt" in t and "Elternabend" in t for t in titles))
-        # Elternabend had remind_at -> no "ohne Erinnerung" warning for it!
-        self.assertFalse(any("ohne Erinnerung: Elternabend" in t for t in titles))
-        self.assertFalse(any("Mathe" in t or "Alt erledigt" in t for t in titles))
+        self.assertTrue(any("Overdue task: File tax return" in t for t in titles))
+        self.assertTrue(any("Upcoming task without reminder: Dentist" in t for t in titles))
+        self.assertTrue(any("Possible schedule conflict" in t and "Dentist" in t and "Parent Night" in t for t in titles))
+        # Parent Night had remind_at -> no "without reminder" warning for it!
+        self.assertFalse(any("without reminder: Parent Night" in t for t in titles))
+        self.assertFalse(any("Math" in t or "Already Finished" in t for t in titles))
 
     def test_v030_active_gateway_push_respects_quiet_hours_and_no_double_notify(self):
         pushed: list[tuple[str, dict]] = []
@@ -352,7 +352,7 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertGreater(rep_day.pushed_count, 0)
         self.assertEqual(len(pushed), 1)
         self.assertEqual(pushed[0][1]["platform"], "telegram")
-        self.assertIn("KEINE Schreib-, Sende- oder Cronjob-Tools", pushed[0][0])
+        self.assertIn("Do NOT execute any write, send, or cronjob tools", pushed[0][0])
 
         # Running again does NOT push the same proposals twice
         rep_again = radar.run_scan(allow_push=True)
@@ -397,11 +397,11 @@ class TestBackgroundRadar(unittest.TestCase):
 
         # 3. Fires once on normal Desktop/iOS message via interactive pre_llm_call context (never out-of-band post_message)
         res = radar.on_pre_llm_call_desktop_nudge(
-            session_id="local-1", user_message="Guten Morgen Ares", platform="desktop"
+            session_id="local-1", user_message="Good morning", platform="desktop"
         )
         assert res is not None
         self.assertIn("TÜV Termin", res["context"])
-        self.assertIn("Vorschlag:", res["context"])
+        self.assertIn("Suggested:", res["context"])
         self.assertEqual(len(posted_cards), 0)
 
         # Second turn in Desktop -> already shown, stays silent
@@ -452,7 +452,7 @@ class TestBackgroundRadar(unittest.TestCase):
         items = self.store.list_proposals(state="open")
         car_items = [it for it in items if it["source"] == "car_sessions"]
         self.assertEqual(len(car_items), 1)
-        self.assertIn("Auto/API", car_items[0]["reason"])
+        self.assertIn("API/voice", car_items[0]["reason"])
         # Desktop-only NEVER pushes to Telegram and NEVER pre-marks desktop_shown_at!
         self.assertEqual(len(tg_pushes), 0)
         self.assertEqual(report.pushed_count, 0)
@@ -504,7 +504,7 @@ class TestBackgroundRadar(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(self.home)
         try:
             class _FakeCtx:
-                profile_name = "ares"
+                profile_name = "personal"
                 def get_config(self, key, default=None):
                     return {"mode": "suggest", "background_radar": {"enabled": True, "notify_via_gateway": False}}.get(key, default)
                 def set_config(self, *_a): pass
@@ -583,31 +583,31 @@ class TestBackgroundRadar(unittest.TestCase):
     def test_v044_two_distinct_mails_from_same_sender_not_deduplicated(self):
         p1 = self.radar.ingest_external_finding(
             {
-                "fingerprint": "mail-zahnarzt",
+                "fingerprint": "mail-dentist",
                 "source": "mail",
-                "title": "Wichtige Mail: Termin Zahnarzt",
-                "reason": "Ungelesene Mail von Stefan Maier <stefan@example.de> (via himalaya, ungelesen belassen).",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Dentist Appointment",
+                "reason": "Unread email from Alice Example <alice@example.org> (via himalaya, left unread).",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
         p2 = self.radar.ingest_external_finding(
             {
-                "fingerprint": "mail-autohaus",
+                "fingerprint": "mail-garage",
                 "source": "mail",
-                "title": "Wichtige Mail: Termin Autohaus",
-                "reason": "Ungelesene Mail von Stefan Maier <stefan@googlemail.com> (via himalaya, ungelesen belassen).",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Car Service Appointment",
+                "reason": "Unread email from Alice Example <alice@example.org> (via himalaya, left unread).",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
         p3_dup = self.radar.ingest_external_finding(
             {
-                "fingerprint": "mail-zahnarzt-2",
+                "fingerprint": "mail-dentist-2",
                 "source": "mail",
-                "title": "Wichtige Mail: Termin Zahnarzt",
-                "reason": "Ungelesene Mail von Stefan Maier <stefan@example.de> (via himalaya, ungelesen belassen).",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Dentist Appointment",
+                "reason": "Unread email from Alice Example <alice@example.org> (via himalaya, left unread).",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
@@ -717,8 +717,8 @@ class TestBackgroundRadar(unittest.TestCase):
         report = self.radar.run_scan(force=True)
         titles = [it["title"] for it in self.store.list_proposals(state="open")]
 
-        self.assertTrue(any("Überfälliger Cronjob: Morning Digest" in t for t in titles), titles)
-        self.assertTrue(any("Cron-Scheduler hängt" in t for t in titles), titles)
+        self.assertTrue(any("Overdue cron job: Morning Digest" in t for t in titles), titles)
+        self.assertTrue(any("Cron scheduler stalled" in t for t in titles), titles)
         self.assertFalse(any("Future Backup" in t for t in titles), titles)
         self.assertFalse(any("Paused Old Job" in t for t in titles), titles)
         self.assertEqual(len(report.created_ids), 2)
@@ -774,17 +774,17 @@ class TestBackgroundRadar(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             set_mode=lambda _m: None,
-            profile_name_provider=lambda: "ares",
+            profile_name_provider=lambda: "personal",
             on_clear_runtime=lambda: None,
             radar=self.radar,
             set_notify_limit=lambda v: (saved.append(v), self.cfg_dict["background_radar"].__setitem__("max_pushes_per_day", v)),
         )
         out20 = ctrl.handle_slash("notify limit 20")
-        self.assertIn("20/Tag", out20)
+        self.assertIn("20/day", out20)
         self.assertEqual(saved[-1], 20)
         self.assertEqual(load_proactive_config(self.cfg_dict).background_radar.max_pushes_per_day, 20)
         out0 = ctrl.handle_slash("notify limit 0")
-        self.assertIn("unbegrenzt", out0)
+        self.assertIn("unlimited", out0)
         self.assertEqual(saved[-1], 0)
 
     def test_v052_quiet_hours_deferred_finding_flushes_promptly_after_quiet_hours(self):
@@ -807,11 +807,11 @@ class TestBackgroundRadar(unittest.TestCase):
         )
         pid = radar.ingest_external_finding(
             {
-                "fingerprint": "mail-picnic-0552",
+                "fingerprint": "mail-gathering-0552",
                 "source": "mail",
-                "title": "Wichtige Mail: Einladung: Picnic - Fr 4. Dez.",
-                "reason": "Ungelesene Mail um 05:52",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Invitation: Team Gathering - Fri 4 Dec",
+                "reason": "Unread email at 05:52",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=True,
         )
@@ -828,7 +828,7 @@ class TestBackgroundRadar(unittest.TestCase):
         count_ok, _note_ok = radar.flush_pending_pushes()
         self.assertEqual(count_ok, 1)
         self.assertEqual(len(pushes), 1)
-        self.assertIn("Picnic", pushes[0])
+        self.assertIn("Team Gathering", pushes[0])
 
         # Second flush at 07:36 -> 0 pushes (no double delivery)
         clock[0] = datetime(2026, 12, 4, 7, 36, tzinfo=timezone.utc)
@@ -842,9 +842,9 @@ class TestBackgroundRadar(unittest.TestCase):
             {
                 "fingerprint": "inv-1",
                 "source": "mail",
-                "title": "Wichtige Mail: Einladung: Training Schützen Extra - Do 7. Jan. 2027 16:00",
-                "reason": "Ungelesene Mail",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Invitation: Club Practice Extra - Thu 7. Jan. 2027 16:00",
+                "reason": "Unread email",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
@@ -852,9 +852,9 @@ class TestBackgroundRadar(unittest.TestCase):
             {
                 "fingerprint": "inv-2",
                 "source": "mail",
-                "title": "Wichtige Mail: Einladung: Training Schützen Extra - Mo 4. Jan. 2027 16:00",
-                "reason": "Ungelesene Mail",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Invitation: Club Practice Extra - Mon 4. Jan. 2027 16:00",
+                "reason": "Unread email",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
@@ -862,9 +862,9 @@ class TestBackgroundRadar(unittest.TestCase):
             {
                 "fingerprint": "inv-3",
                 "source": "mail",
-                "title": "Wichtige Mail: Einladung: Training Schützen Extra - Di 29. Dez. 2026 16:00",
-                "reason": "Ungelesene Mail",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Invitation: Club Practice Extra - Tue 29. Dec. 2026 16:00",
+                "reason": "Unread email",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
@@ -877,9 +877,9 @@ class TestBackgroundRadar(unittest.TestCase):
             {
                 "fingerprint": "wk-1",
                 "source": "mail",
-                "title": "Wichtige Mail: Aktualisierte Einladung: Schützen - Wöchentlich von 17:30 bis 19",
-                "reason": "Ungelesene Mail",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Updated Invitation: Club Practice - Weekly from 17:30 to 19:00",
+                "reason": "Unread email",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
@@ -887,9 +887,9 @@ class TestBackgroundRadar(unittest.TestCase):
             {
                 "fingerprint": "wk-2",
                 "source": "mail",
-                "title": "Wichtige Mail: Aktualisierte Einladung: Schützen - Wöchentlich von 17:30 bis 19",
-                "reason": "Ungelesene Mail",
-                "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
+                "title": "Important Mail: Updated Invitation: Club Practice - Weekly from 17:30 to 19:00",
+                "reason": "Unread email",
+                "suggested_action": "Check or add to Calendar first.",
             },
             allow_push=False,
         )
@@ -928,7 +928,7 @@ class TestBackgroundRadar(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             set_mode=lambda _m: None,
-            profile_name_provider=lambda: "ares",
+            profile_name_provider=lambda: "personal",
             on_clear_runtime=lambda: None,
             radar=radar,
             now_provider=lambda: clock[0],
@@ -950,8 +950,8 @@ class TestBackgroundRadar(unittest.TestCase):
 
         # User snoozes the proposal for 2 hours (until 12:00)
         reply = ctrl.handle_slash(f"inbox snooze {pid} 2h")
-        self.assertIn("verschoben", reply)
-        self.assertIn("gesnoozed bis", ctrl.format_inbox())
+        self.assertIn("Snoozed proposal", reply)
+        self.assertIn("snoozed until", ctrl.format_inbox())
 
         # At 11:00 -> still snoozed: neither Telegram flush nor Desktop nudge fires
         clock[0] = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)
@@ -976,7 +976,7 @@ class TestBackgroundRadar(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             set_mode=lambda _m: None,
-            profile_name_provider=lambda: "ares",
+            profile_name_provider=lambda: "personal",
             on_clear_runtime=lambda: None,
             radar=self.radar,
             set_quiet_hours=lambda v: (saved.append(v), self.cfg_dict.setdefault("delivery_gate", {}).__setitem__("quiet_hours", v)),
@@ -991,11 +991,11 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertFalse(qh.contains(7, 15))
 
         out_bad = ctrl.handle_slash("quiet 99:00-10:00")
-        self.assertIn("Ungültig", out_bad)
+        self.assertIn("Invalid", out_bad)
         self.assertEqual(len(saved), 1)
 
         out_off = ctrl.handle_slash("quiet off")
-        self.assertIn("ausgeschaltet", out_off)
+        self.assertIn("disabled", out_off)
         self.assertEqual(saved[-1], "")
         self.assertIsNone(load_proactive_config(self.cfg_dict).delivery_gate.quiet_hours)
 
@@ -1005,7 +1005,7 @@ class TestBackgroundRadar(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(self.home)
         try:
             class _FakeCtx:
-                profile_name = "ares"
+                profile_name = "personal"
                 def get_config(self, key, default=None):
                     return {"mode": "suggest", "background_radar": {"enabled": True, "notify_via_gateway": False}}.get(key, default)
                 def set_config(self, *_a): pass
@@ -1066,7 +1066,7 @@ class TestBackgroundRadar(unittest.TestCase):
             store=self.store,
             get_config=lambda: load_proactive_config(self.cfg_dict),
             set_mode=lambda _m: None,
-            profile_name_provider=lambda: "ares",
+            profile_name_provider=lambda: "personal",
             on_clear_runtime=lambda: None,
             radar=radar,
             set_proposal_expire_days=lambda d: (saved_ttl.append(d), self.cfg_dict["background_radar"].__setitem__("proposal_expire_days", d)),
@@ -1096,7 +1096,7 @@ class TestBackgroundRadar(unittest.TestCase):
         assert p_old is not None and p_snoozed is not None
 
         # Snooze second item for 10 days (past the 7-day default TTL)
-        self.assertIn("verschoben", ctrl.handle_slash(f"inbox snooze {p_snoozed} 10d"))
+        self.assertIn("Snoozed proposal", ctrl.handle_slash(f"inbox snooze {p_snoozed} 10d"))
 
         # Jump 8 days ahead -> p_old MUST expire, p_snoozed MUST stay open!
         clock[0] = base + timedelta(days=8)
@@ -1121,9 +1121,9 @@ class TestBackgroundRadar(unittest.TestCase):
         )
 
         # Slash command /proact inbox ttl 14 & off
-        self.assertIn("14 Tage", ctrl.handle_slash("inbox ttl 14"))
+        self.assertIn("14 days", ctrl.handle_slash("inbox ttl 14"))
         self.assertEqual(saved_ttl[-1], 14)
-        self.assertIn("ausgeschaltet", ctrl.handle_slash("inbox ttl off"))
+        self.assertIn("disabled", ctrl.handle_slash("inbox ttl off"))
         self.assertEqual(saved_ttl[-1], 0)
 
     def test_v061_builtin_auto_resolve_cron_health_and_markdown_tasks_failsafe(self):

@@ -4,8 +4,8 @@
 pack_version: 1
 name: hermes-proactivity-pack
 description: >-
-  All-in-one, spurlos an- und abschaltbare Proaktivität für Hermes Agent
-  (Start im non-intrusiven Shadow-Mode, Zero-Residue-Teardown).
+  All-in-one, cleanly toggleable zero-residue proactivity layer for Hermes Agent
+  (starts safely in shadow mode with clean teardown).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
     ref: "5ff5be1b77585f0becfa244ae757617899023340"

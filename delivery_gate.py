@@ -123,8 +123,8 @@ class DeliveryGate:
                 if should_notify:
                     output = (
                         f"{output}\n\n"
-                        f"— *hermes-proactive:* `{job_name}` hat {streak}× hintereinander das gleiche Ergebnis "
-                        f"geliefert. Weitere identische Meldungen werden zurückgehalten (`hermes cron pause {job_id}`)."
+                        f"— *hermes-proactive:* `{job_name}` returned the same result {streak}× in a row. "
+                        f"Further identical updates will be muted (`hermes cron pause {job_id}`)."
                     )
                     modified = True
 
@@ -196,7 +196,7 @@ class DeliveryGate:
 def _format_held_digest(items: Sequence[HeldItem], expired_count: int) -> str:
     lines: list[str] = []
     if items:
-        lines.append(f"---\n**Außerdem zurückgestellt ({len(items)}):**")
+        lines.append(f"---\n**Also held earlier ({len(items)}):**")
         for item in items:
             ts = format_timestamp(item.created_at)
             snippet = " ".join(item.body.split())
@@ -204,7 +204,7 @@ def _format_held_digest(items: Sequence[HeldItem], expired_count: int) -> str:
                 snippet = snippet[:157] + "…"
             lines.append(f"- **{item.job_name}** ({ts}, {item.reason}): {snippet}")
     if expired_count > 0:
-        lines.append(f"*(Hinweis: {expired_count} ältere zurückgestellte Meldung(en) sind abgelaufen.)*")
+        lines.append(f"*(Note: {expired_count} older held update(s) expired before delivery.)*")
     return "\n".join(lines)
 
 

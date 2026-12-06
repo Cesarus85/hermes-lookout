@@ -206,7 +206,7 @@ class TestConversationGuard(unittest.TestCase):
             platform="desktop",
         )
         assert dangling is not None
-        self.assertIn("noch **nicht** angelegt", dangling)
+        self.assertIn("was **not** created", dangling)
 
         # Successful family-brain write suppresses phantom warning
         self.guard.on_post_tool_call(
@@ -247,7 +247,7 @@ class TestConversationGuard(unittest.TestCase):
             platform="telegram",
         )
         assert rewritten is not None
-        self.assertIn("tatsächlich **kein** geplanter Job", rewritten)
+        self.assertIn("No scheduled job was actually saved", rewritten)
 
         # With successful cronjob_manage call -> untouched
         self.guard.on_post_tool_call(
@@ -412,7 +412,7 @@ class TestDeliveryGate(unittest.TestCase):
         res_morning = self.gate.transform_cron_output(response_text="Guten Morgen, 2 neue Termine.")
         assert res_morning is not None
         self.assertIn("Guten Morgen, 2 neue Termine.", res_morning)
-        self.assertIn("Außerdem zurückgestellt (1)", res_morning)
+        self.assertIn("Also held earlier (1)", res_morning)
         self.assertIn("Nacht-Update: Backup erfolgreich", res_morning)
 
     def test_interactive_chat_never_touched(self):

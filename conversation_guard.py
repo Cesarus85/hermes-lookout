@@ -530,30 +530,17 @@ class ConversationGuard:
             )
             return None
 
-        # Match language of the matched sentence cleanly
-        looks_german = any(
-            tok in matched.lower()
-            for tok in ("ich ", "erinnerung", "angelegt", "eingerichtet", "geplant", "wurde", "jetzt", "nun", "cron-job")
-        )
         if is_dangling:
             notice = (
-                "\n\n> **Hinweis (hermes-proactive):** Der angekündigte Job wurde in diesem Turn "
-                "noch **nicht** angelegt (das Modell hat vor `cronjob_manage` abgebrochen). "
-                "Schreib kurz „weiter“ oder probier den Schritt erneut."
-                if looks_german
-                else "\n\n> **Note (hermes-proactive):** The announced job was **not** created in "
-                     "this turn (the model stopped before calling `cronjob_manage`). Reply "
-                     "\"continue\" or retry the step."
+                "\n\n> **Note (hermes-proactive):** The announced job was **not** created in "
+                "this turn (the model stopped before calling `cronjob_manage`). Reply "
+                "\"continue\" or retry the step."
             )
         else:
             notice = (
-                "\n\n> **Hinweis (hermes-proactive):** In diesem Turn wurde tatsächlich **kein** "
-                "geplanter Job in Hermes angelegt (`cronjob_manage` wurde nicht erfolgreich ausgeführt). "
-                "Bitte prüfe `/cron list` oder bestätige kurz, falls ich die Aufgabe wirklich anlegen soll."
-                if looks_german
-                else "\n\n> **Note (hermes-proactive):** No scheduled job was actually saved in Hermes "
-                     "during this turn (`cronjob_manage` was not executed). Check `/cron list` or ask "
-                     "again if you want me to create it."
+                "\n\n> **Note (hermes-proactive):** No scheduled job was actually saved in Hermes "
+                "during this turn (`cronjob_manage` was not executed). Check `/cron list` or ask "
+                "again if you want me to create it."
             )
         return response_text + notice
 

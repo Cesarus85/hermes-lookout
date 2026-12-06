@@ -1,79 +1,158 @@
 # hermes-proactive
 
-Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die Proaktivitäts-Bausteine aus [NousResearch/hermes-agent#158538](https://github.com/NousResearch/hermes-agent/issues/158538) ohne Core-Patches bereitstellt – **spurlos an- und abschaltbar** und auf jeder Hermes-Installation nutzbar.
+A modular, zero-dependency, **zero-residue proactivity layer for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** implementing the architecture discussed in [NousResearch/hermes-agent#158538](https://github.com/NousResearch/hermes-agent/issues/158538) without any core patches.
 
-## Zero-Residue-Garantie
+Install it in one command, start safely in silent `shadow` mode, toggle every capability right from chat, and remove it cleanly without leaving a single trace in your Hermes profile.
 
-* Verändert **niemals** `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db` oder fremde Sektionen in `config.yaml`.
-* Alle Hooks, Commands und System-Prompt-Abschnitte existieren nur im Arbeitsspeicher und verschwinden sofort bei `hermes plugins disable hermes-proactive`.
-* Der gesamte persistente Zustand liegt isoliert in `<HERMES_HOME>/plugin-data/hermes-proactive/ledger.db` (`0700`/`0600`) und wird durch `hermes proactive teardown --purge` restlos entfernt.
-* Keine externen Python-Abhängigkeiten (reine Python-Standardbibliothek), besteht `hermes plugins validate` mit `security scan — safe` und `no core override`.
-* Startet nach Installation standardmäßig im **`shadow`-Modus** (rein beobachtend, null Eingriffe).
+---
 
-## Module (`v0.6.1`)
+## Why `hermes-proactive`?
 
-1. **Gesprächs-Proaktivität (`conversation_guard`)**
-   * Injiziert im aktiven Modus (`suggest`/`full`) auf interaktiven Surfaces (nie auf `api_server` oder Cron) eine kompakte Proaktivitäts- & **Kalender-zuerst-Regel**: feste Termine zuerst in den Kalender, Aufgaben/Notizen in Vault/Family Brain, zeitversetzte Erinnerungen/Watcher als Cronjob.
-   * Validiert `script`- und `monitor_script`-Pfade in `pre_tool_call` (streng *read-only*), bevor eine Bestätigungskarte erscheint, und blockt fehlende Dateien oder leere `no_agent`-Jobs sofort.
-   * Prüft `cronjob_manage` (`create`/`update`) gegen `cron/jobs.json` (*read-only*) auf Duplikate (Name, Prompt, Skript) sowie gegen gemerkte Ablehnungen (`declines`, inkl. Entity-Ankern wie `#158538`, bereinigten Kern-Betreffs und 2-Wort-Subset-Abgleich).
-   * Erzwingt eine Vorschau-Bestätigung (`approve`, inkl. Mode/Skript/Repeat/Delivery), solange Upstream-PR `#158289` noch nicht im Core ist.
-   * **Phantom- & Dangling-Schedule-Guard** für lokale Modelle: Erkennt falsche Erinnerungs-Zusagen und abgebrochene Ankündigungen, ohne legitime Reminder-Tools (`family_brain_*`, `calendar_*`) oder Terminal-Kalender-Skills (`google_api.py calendar create`, `gog calendar`, `gcalcli`) sowie Streaming (`hold_stream=False`) zu stören.
-2. **Read-Only Background Scanner + Telegram- & App-Zustellung (`background_radar`)** *(Opt-in, Default AUS)*
-   * Läuft über Hermes' nativen Idle-Task-Scheduler (`ctx.register_idle_task`) – kein Eintrag in `cron/jobs.json`.
-   * Streng **read-only** über 4 eingebaute Quellen + Companion-Event-Bus:
-     * `cron_health`: fehlgeschlagene Jobs (`failure_streak`), überfällige/stille aktive Jobs (`next_run_at`), hängender Cron-Ticker (`ticker_last_success` Dead-Man-Check), ungated Agent-Watcher, `deliver: all`.
-     * `recent_sessions`: SQLite `?mode=ro` auf `state.db`, erkennt offene Zusagen ohne passenden Job (optional mit `/proact car on` auch aus `api_server`/CarPlay-Sessions, während CarPlay selbst 100 % passiv bleibt).
-     * `markdown_tasks`: liest Markdown-/Obsidian-/Family-Brain-Vaults (*read-only*, Auto-Discovery für `family-brain/config.json`) und erkennt überfällige Aufgaben, anstehende Termine ohne Erinnerung sowie Konflikte.
-     * `mcp_sources` *(optional)*: nur explizit freigegebene Read-Only-MCP-Tools.
-     * **Multi-Profil-Eskalations-Trichter (`/proact funnel add <profil>`):** Liest optional offene Funde aus anderen Hermes-Profilen (z. B. `jarvis`, `vision`) streng **read-only** (`?mode=ro`) in eine zentrale Triage-Inbox zusammen — ohne jemals in fremde Profile zu schreiben.
-     * **Automatische Inbox-Bereinigung (Auto-Resolve & Auto-TTL):** Erledigte Aufgaben (`markdown_tasks`), wieder grüne Cronjobs (`cron_health`) sowie gelesene Mails / vergangene Termine (`hermes-proactive-comms:resolve`) schließen sich automatisch (`resolved`). Ältere offene Einträge ohne aktiven Snooze laufen nach `proposal_expire_days` (Default **7 Tage**, steuerbar per `/proact inbox ttl <tage|off>`) automatisch ab (`expired`), ohne später erneut gemeldet zu werden.
-   * **Zustellung & Snooze (`/proact notify`, `/proact inbox snooze`, `/proact quiet`):**
-     * **Messaging / Telegram (`auto` / `telegram` / `both`):** Proaktiver Push außerhalb der Ruhezeiten (konfigurierbar über `/proact notify limit <0..100>` und `/proact quiet <HH:MM-HH:MM|off>`, Default `5/Tag`, erfordert `plugins.entries.hermes-proactive.allow_gateway_injection: true` + konfigurierten Home-Channel wie `TELEGRAM_HOME_CHANNEL`). Nachts während Quiet Hours geparkte sowie per `/proact inbox snooze <id> <30m|2h|1d|abend|morgen>` verschobene Funde werden alle 5 Min. geprüft und pünktlich nach Ablauf zugestellt.
-     * **Hermes Desktop- / iOS-App (`desktop` / `both`):** Einmaliger **interaktiver** In-Chat-Hinweis über `pre_llm_call`-Kontext beim nächsten Chat-Turn, sodass der Hinweis im echten Verlauf steht und du direkt darauf antworten kannst.
-3. **Anti-Noise Delivery Gate (`delivery_gate`)** *(für agent-backed Cron-Läufe)*
-   * **Repeat-Guard:** Nach *N* identischen normalisierten Ausgaben (Default 3, Zahlen/Zeiten ignoriert) einmaliger Pause-Hinweis, danach `[SILENT]`.
-   * **Per-Target Tagesbudget + Quiet Hours + Held-Digest:** Atomares SQLite-Ledger (`BEGIN IMMEDIATE`) pro Ziel; Überlauf und Nacht-Meldungen (`22:00-07:30`) werden geparkt und an die nächste reguläre Nachricht angehängt.
-   * **Fail-Open-Bypass:** `[CRON_FAILURE]`, beobachtete Tool-Fehler und explizite One-Shot-Jobs werden niemals unterdrückt.
-4. **Steuerung & Rollback (`commands`)**
-   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|snooze <id> <2h|morgen>|dismiss|decline <id>|ttl <tage|off>] | quiet [HH:MM-HH:MM|off] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|limit <0..100>|desktop <on|off>> | car <on|off> | funnel <list|add|remove|clear> | declines | repeats | budget | audit | doctor`
-   * Im Terminal: `hermes proactive status | mode | inbox | quiet | scan | radar | notify | car | funnel | doctor | audit | teardown --purge`
+Making an AI agent truly proactive without turning it into a spam bot is hard. Most ad-hoc cron prompts suffer from four real-world problems:
 
-## Ein-Befehl-Installation (auf jeder Hermes-Installation)
+1. **Duplicate & unwanted reminders** — the model forgets you already have a similar job or said "no thanks" last week.
+2. **Phantom schedules** — local or smaller models say *"I've set a reminder for tomorrow at 9 AM"* without actually calling `cronjob_manage`.
+3. **Notification fatigue** — noisy cron jobs repeat the same status 10 times a day or ping you at 3 AM.
+4. **Profile pollution** — editing `SOUL.md`, `MEMORY.md`, or `cron/jobs.json` makes experiments painful to roll back.
+
+`hermes-proactive` solves all four cleanly in a single pure-Python-stdlib plugin — and pairs seamlessly with [`hermes-proactive-comms`](https://github.com/Cesarus85/hermes-proactive-comms) for strictly read-only Email (including realtime `IMAP IDLE`) and Calendar monitoring.
+
+---
+
+## Zero-Residue & Safety Guarantees
+
+- **Never modifies your core profile files:** `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, and unrelated keys in `config.yaml` remain byte-for-byte untouched.
+- **In-memory hooks & prompt sections:** All runtime hooks, slash commands, and system-prompt additions vanish immediately when you run `hermes plugins disable hermes-proactive`.
+- **Isolated storage:** All persistent plugin data lives exclusively in `<HERMES_HOME>/plugin-data/hermes-proactive/ledger.db` (`0700`/`0600`) and is completely wiped by `hermes proactive teardown --purge`.
+- **Pure Python standard library:** Zero `pip` dependencies. Passes `hermes plugins validate` with `security scan — safe` and `no core override`.
+- **Safe default (`shadow` mode):** Installing and enabling the plugin changes **nothing** in your chats or cron deliveries until you explicitly switch to `suggest` or `full`.
+- **Streaming-safe & voice-safe:** Never sets `hold_stream=True` on interactive chats and stays 100% passive on `api_server`/voice/CarPlay surfaces.
+
+---
+
+## Features Explained (`v0.6.2`)
+
+### 1. Conversation Guard (`conversation_guard`)
+Protects interactive chats whenever scheduling or reminders come up:
+
+- **Calendar-First Guidance:** Injects a concise in-memory prompt rule (only in `suggest`/`full` mode on interactive surfaces): put concrete appointments into the user's Calendar first, tasks/notes into task vaults, and use cron jobs only for delayed nudges or watchers.
+- **Pre-Flight Script Path Validation (`pre_tool_call`):** Before showing any approval card, verifies that `script` / `monitor_script` file paths actually exist on disk and blocks empty `no_agent` jobs immediately.
+- **Duplicate & Decline Memory:** Checks `cronjob_manage` (`create`/`update`) against `cron/jobs.json` (read-only) for semantic or script duplicates and against your remembered declines (`/proact declines`, with entity anchors like `#158538`, normalized core topics, and 2-word subset matching).
+- **Approval Card Fallback:** Forces a human-readable confirmation card showing schedule, mode, script, repeat, and delivery target whenever native schedule cards (PR `#158289`) are not yet present.
+- **Phantom & Dangling Schedule Guard:** Catches both false claims (*"I scheduled your reminder"*) and cut-off announcements (*"Now creating the cron job:"*) whenever no scheduling/calendar/task write tool succeeded — while cleanly recognizing native calendar/task tools (`calendar_*`, `reminder_*`, `family_brain_*`) and CLI calendar tools (`google_api.py calendar create`, `gog`, `gcalcli`).
+
+### 2. Read-Only Background Radar (`background_radar`, opt-in)
+Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-task scheduler (`ctx.register_idle_task`, zero entries added to `cron/jobs.json`):
+
+- **`cron_health`:** Flags failing cron jobs (`failure_streak >= 2`), overdue/stalled jobs (`next_run_at` missed past grace window), stalled cron scheduler heartbeats (`ticker_last_success` dead-man check), ungated agent watchers lacking a `monitor_script`, and noisy `deliver: all` broadcasts.
+- **`recent_sessions`:** Opens `state.db` with SQLite `?mode=ro` to spot open commitments you mentioned in chat without a matching job (optionally also scanning `api_server`/CarPlay voice sessions via `/proact car on` while keeping voice surfaces completely passive).
+- **`markdown_tasks`:** Reads Markdown/Obsidian task vaults read-only (with auto-discovery for `family-brain/config.json`) to surface overdue tasks, upcoming deadlines without reminders, and tight schedule clashes.
+- **`mcp_sources` *(optional)*:** Runs only explicitly allowlisted, code-enforced read-only MCP tools (blocks mutating verbs).
+- **Multi-Profile Escalation Funnel (`/proact funnel add <profile>`):** Optionally aggregates open radar findings from sibling Hermes profiles (e.g. `work`, `ops`) strictly read-only (`?mode=ro`) into one central inbox — never writing to peer profiles.
+- **Companion Event-Bus (`hermes-proactive-comms:finding` & `:resolve`):** Automatically ingests Email & Calendar findings from [`hermes-proactive-comms`](https://github.com/Cesarus85/hermes-proactive-comms) through the exact same decline filter, date-aware deduplication, quiet hours, snooze, and delivery pipeline.
+
+### 3. Proactive Delivery, Snooze, Quiet Hours & Self-Cleaning Inbox
+- **Messaging Push (`auto` / `telegram` / `both`):** Sends concise briefs to your configured Home Channel (e.g. `TELEGRAM_HOME_CHANNEL`) outside quiet hours, bounded by a configurable daily push cap (`/proact notify limit <0..100>`, default `5/day`, `0` = unlimited). Requires `allow_gateway_injection: true` under `plugins.entries.hermes-proactive` in `config.yaml`.
+- **Interactive Desktop / Mobile App Nudge (`desktop` / `both`):** Surfaces unseen open findings once as an interactive in-chat `pre_llm_call` context note during your next chat turn so the hint lives in real chat history and you can reply directly.
+- **5-Minute Deferred & Snooze Flusher (0 tokens):** Findings parked during quiet hours or snoozed with `/proact inbox snooze <id> <30m|2h|1d|evening|tomorrow|HH:MM>` are automatically flushed within minutes once quiet hours or the snooze deadline end.
+- **Live Quiet Hours (`/proact quiet`):** Adjust quiet hours directly in chat (e.g. `/proact quiet 23:00-07:00` or `/proact quiet off`) without editing YAML.
+- **Automatic Inbox Housekeeping (Auto-Resolve & Auto-TTL):**
+  - Open proposals close automatically (`resolved`) when a mail is read, a calendar event passes (`hermes-proactive-comms:resolve`), a Markdown task is marked done, or a failing cron job recovers (fail-safe: only when the source scanned cleanly).
+  - Unattended open proposals automatically expire (`expired`) after `proposal_expire_days` (default **7 days**, adjustable via `/proact inbox ttl <days|off>`) without ever re-triggering for the same fingerprint. Actively snoozed items are protected until their snooze time passes.
+
+### 4. Anti-Noise Delivery Gate (`delivery_gate`)
+Guards agent-backed cron runs from spamming your chat:
+
+- **Repeat Suppression:** After *N* identical normalized outputs (default `3`, ignoring changing numbers/timestamps), appends a one-time pause hint and mutes further identical runs to `[SILENT]`. Resets automatically when the output meaningfully changes.
+- **Per-Target Daily Budget + Quiet Hours + Held Digest:** Atomic SQLite ledger (`BEGIN IMMEDIATE`) per destination. Overflow and quiet-hour updates (`22:00-07:30` default) are held cleanly and appended as a compact digest to the next allowed message.
+- **Fail-Open Safety Bypass:** `[CRON_FAILURE]`, observed tool errors, and explicit one-shot reminders are **never** suppressed.
+
+---
+
+## Quick Installation
 
 ```bash
-# Nur Proaktivitäts-Basis (ohne E-Mail & Kalender)
+# Core proactivity plugin only
 hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive/main/hermes-pack.yaml
 
-# Komplett-Paket (Proaktivität + read-only E-Mail & Kalender)
+# Complete Pack (Proactivity + Read-Only Email & Calendar with realtime IMAP IDLE)
 hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive-comms/main/hermes-pack-comms.yaml
 
-# Für ein bestimmtes Profil:
-hermes --profile <profilname> plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive/main/hermes-pack.yaml
+# Install into a specific Hermes profile:
+hermes --profile <profile-name> plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive/main/hermes-pack.yaml
 ```
 
-### Schnellstart nach der Installation
+### Quick Start in Chat
 
 ```text
-/proact doctor              # Prüfung (startet sicher im shadow-Modus)
-/proact mode suggest        # Gesprächs-Guard & Delivery-Gate aktivieren
-/proact radar on            # Read-Only Background-Radar aktivieren
-/proact notify on           # Optional: aktive Pushes (erfordert allow_gateway_injection: true in config.yaml)
-/proact notify channel both # Telegram-Push + interaktiver App-Hinweis
+/proact doctor                 # Verify setup (starts safely in shadow mode)
+/proact mode suggest           # Enable Conversation Guard & Delivery Gate
+/proact radar on               # Enable read-only Background Radar
+/proact scan                   # Run an immediate read-only scan
+/proact notify on              # Optional: active pushes (needs allow_gateway_injection: true in config.yaml)
+/proact notify channel both    # Push to Telegram + interactive App nudge
+/proact notify limit 10        # Optional: set daily push limit (0 = unlimited)
+/proact quiet 22:30-07:30      # Optional: customize quiet hours
 ```
 
-## Spurloses Abschalten / Rückbau
+---
+
+## Command Reference
+
+### In-Chat Slash Commands (`/proact`)
+
+| Command | Description |
+| --- | --- |
+| `/proact status` | Show active mode, modules, inbox counts, TTL, and quiet hours |
+| `/proact mode <off\|shadow\|suggest\|full>` | Switch operating mode (`shadow` observes silently; `suggest` activates guards) |
+| `/proact inbox [list\|clear]` | List or clear open radar proposals |
+| `/proact inbox accept <id>` | Mark a proposal as accepted and show its recommended next step |
+| `/proact inbox snooze <id> <spec>` | Defer a proposal (`30m`, `2h`, `1d`, `afternoon`, `evening`, `tomorrow`, `week`, `HH:MM`) |
+| `/proact inbox dismiss <id>` | Hide a proposal once |
+| `/proact inbox decline <id>` | Permanently decline a topic and remember it in `/proact declines` |
+| `/proact inbox ttl [1..365\|off]` | Configure automatic expiration of old open inbox items (default `7` days) |
+| `/proact quiet [HH:MM-HH:MM\|off]` | View or update quiet hours live |
+| `/proact scan` | Trigger a read-only background radar scan immediately |
+| `/proact radar <on\|off>` | Toggle the periodic idle radar scanner |
+| `/proact notify <on\|off\|test\|channel\|limit\|desktop>` | Configure proactive Telegram/App delivery and send a test notification |
+| `/proact car <on\|off>` | Toggle read-only radar scanning of API/voice sessions (surfaces stay passive) |
+| `/proact funnel [list\|add\|remove\|clear]` | Aggregate open findings from sibling Hermes profiles read-only |
+| `/proact declines [list\|forget <id>\|clear]` | Inspect or clear remembered declined topics |
+| `/proact repeats [list\|reset [job_id]]` | Inspect or reset cron repeat-suppression streaks |
+| `/proact budget [reset]` | View or reset today's delivery budget and held updates |
+| `/proact audit [N]` | Show the last *N* shadow/audit events |
+| `/proact doctor` | Run full health and seam diagnostics |
+
+### Terminal CLI (`hermes proactive ...`)
 
 ```bash
-# Soft-Off (Profil sofort wieder im Originalzustand, Verlauf bleibt für später erhalten)
+hermes proactive status
+hermes proactive doctor
+hermes proactive inbox
+hermes proactive scan
+hermes proactive quiet 23:00-07:00
+hermes proactive mode suggest
+```
+
+---
+
+## Clean Disable & Zero-Residue Uninstall
+
+```bash
+# Soft-Off (instant rollback — profile immediately back to original behavior, history kept)
 hermes plugins disable hermes-proactive
 
-# Hard-Rollback (löscht alle Plugin-Daten + entfernt das Plugin)
+# Hard-Rollback (wipes all isolated plugin data and uninstalls the plugin)
 hermes proactive teardown --purge
 hermes plugins remove hermes-proactive
 ```
 
-## Tests ausführen
+---
+
+## Running Tests
 
 ```bash
 python3 -W error -m unittest discover -s tests -v
 ```
+
+*(Note: Both English and German conversational/email cues are detected seamlessly out of the box, while all user-facing docs, status output, and command help are in clean English.)*
