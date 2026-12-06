@@ -11,4 +11,4 @@ description: >-
   0-token read-only radar for Hermes Agent (starts safely in shadow mode).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
-    ref: "PENDING_LOOKOUT_090_SHA"
+    ref: "753fb7f93c29da2ae6a0e408d5afedc47c8b6df5"
