@@ -1,3 +1,5 @@
+![Hermes Lookout](docs/banner.png)
+
 # hermes-lookout
 
 A modular, zero-dependency, **zero-residue proactivity guard, anti-noise delivery gate, and 0-token read-only background radar for [Hermes Agent](https://github.com/NousResearch/hermes-agent)**.
@@ -31,7 +33,7 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 
 ---
 
-## Features Explained (`v0.9.1`)
+## Features Explained (`v1.0.0`)
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:
