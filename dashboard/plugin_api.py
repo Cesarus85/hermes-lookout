@@ -275,6 +275,25 @@ def _count_comms_findings_ro(home: Path) -> int:
                 pass
 
 
+def _count_comms_triage_cache_ro(home: Path) -> int:
+    db_file = home / "plugin-data" / "hermes-lookout-comms" / "comms.db"
+    if not db_file.is_file():
+        return 0
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2.0)
+        row = conn.execute("SELECT COUNT(*) FROM triage_cache").fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _load_comms_companion_module(home: Path, module_name: str) -> Any:
     """Dynamically load a read-only helper module from installed ``hermes-lookout-comms`` if present."""
     comms_root = home / "plugins" / "hermes-lookout-comms"
@@ -559,6 +578,9 @@ class LookoutDashboardService:
                 "mail_backend": str(c_mail.get("backend") or "auto"),
                 "mail_accounts": accounts,
                 "realtime_idle": bool(c_mail.get("realtime_idle", False)),
+                "llm_triage": bool(c_mail.get("llm_triage", False)),
+                "max_llm_triage_per_scan": int(c_mail.get("max_llm_triage_per_scan", 5)),
+                "triage_cache_count": _count_comms_triage_cache_ro(home),
                 "vip_senders": [str(s) for s in (c_mail.get("vip_senders") or [])],
                 "ignore_senders": [str(s) for s in (c_mail.get("ignore_senders") or [])],
                 "calendar_enabled": bool(c_cal.get("enabled", True)),
@@ -784,6 +806,47 @@ class LookoutDashboardService:
         _write_plugin_entry_settings(self._home(), "hermes-lookout-comms", _apply)
         return {"ok": True, "kind": k, "op": operation, "value": val, "message": f"Updated {k} rule ({operation}: {val})."}
 
+    def update_comms_triage(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        max_per_scan: Optional[int] = None,
+    ) -> dict[str, Any]:
+        if enabled is None and max_per_scan is None:
+            raise ValueError("Provide 'enabled' and/or 'max_per_scan'.")
+        parsed_cap: Optional[int] = None
+        if max_per_scan is not None:
+            if isinstance(max_per_scan, bool):
+                raise ValueError("max_per_scan must be an integer between 1 and 20.")
+            try:
+                parsed_cap = int(max_per_scan)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("max_per_scan must be an integer between 1 and 20.") from exc
+            if parsed_cap < 1 or parsed_cap > 20:
+                raise ValueError("max_per_scan must be between 1 and 20.")
+
+        def _apply(settings: dict[str, Any]) -> None:
+            mail = settings.setdefault("mail", {})
+            if not isinstance(mail, dict):
+                mail = {}
+                settings["mail"] = mail
+            if enabled is not None:
+                mail["llm_triage"] = bool(enabled)
+            if parsed_cap is not None:
+                mail["max_llm_triage_per_scan"] = parsed_cap
+
+        updated = _write_plugin_entry_settings(self._home(), "hermes-lookout-comms", _apply)
+        mail_out = updated.get("mail") if isinstance(updated.get("mail"), dict) else {}
+        is_on = bool(mail_out.get("llm_triage", False))
+        cap_out = int(mail_out.get("max_llm_triage_per_scan", 5))
+        state_lbl = "ON (headers-only, cached)" if is_on else "OFF (0 tokens)"
+        return {
+            "ok": True,
+            "llm_triage": is_on,
+            "max_llm_triage_per_scan": cap_out,
+            "message": f"Stage 2 AI header triage is now {state_lbl} (max {cap_out}/scan).",
+        }
+
     def discover_calendars(self) -> dict[str, Any]:
         home = self._home()
         raw_cfg = _read_yaml_config(home)
@@ -909,6 +972,21 @@ if APIRouter is not None:
     def api_update_comms_rule(body: _CommsRuleBody) -> dict[str, Any]:
         try:
             return _service.update_comms_rule(body.kind, body.op, body.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/comms/triage")
+    def api_update_comms_triage(body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid triage payload.")
+        raw_enabled = body.get("enabled")
+        if raw_enabled is not None and not isinstance(raw_enabled, bool):
+            raise HTTPException(status_code=400, detail="'enabled' must be a boolean.")
+        try:
+            return _service.update_comms_triage(
+                enabled=raw_enabled,
+                max_per_scan=body.get("max_per_scan"),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

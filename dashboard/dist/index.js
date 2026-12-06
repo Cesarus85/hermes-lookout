@@ -41,6 +41,7 @@
     const [vipInput, setVipInput] = useState("");
     const [ignoreInput, setIgnoreInput] = useState("");
     const [calInput, setCalInput] = useState("");
+    const [triageCapInput, setTriageCapInput] = useState("5");
     const [discoveredCals, setDiscoveredCals] = useState(null);
     const [warmupResult, setWarmupResult] = useState(null);
 
@@ -57,6 +58,9 @@
             setQuietInput(res.lookout.quiet_hours || "off");
             setTtlInput(String(res.lookout.proposal_expire_days ?? 7));
             setLimitInput(String(res.lookout.max_pushes_per_day ?? 5));
+          }
+          if (res && res.comms) {
+            setTriageCapInput(String(res.comms.max_llm_triage_per_scan ?? 5));
           }
         })
         .catch(function (err) {
@@ -109,6 +113,12 @@
       if (!clean) return;
       return runAction(function () {
         return postJSON("/comms/rules", { kind: kind, op: op, value: clean });
+      });
+    }
+
+    function handleCommsTriage(patch) {
+      return runAction(function () {
+        return postJSON("/comms/triage", patch);
       });
     }
 
@@ -247,7 +257,7 @@
             "div",
             { className: "hl-stat-sub" },
             comms.installed
-              ? "IDLE: " + (comms.realtime_idle ? "on" : "off") + " · VIP: " + (comms.vip_senders || []).length + " · Cal: " + (comms.calendar_ids || []).length
+              ? "IDLE: " + (comms.realtime_idle ? "on" : "off") + " · AI Triage: " + (comms.llm_triage ? "on" : "off") + " · VIP: " + (comms.vip_senders || []).length
               : "Install hermes-lookout-comms"
           )
         )
@@ -557,6 +567,42 @@
           { className: "hl-card" },
           h("h2", { className: "hl-section-title" }, "Monitored Accounts & Google Calendars"),
           h("div", { className: "hl-card-detail", style: { marginBottom: "10px" } }, "Mail accounts (read-only): " + (comms.mail_accounts || ["default"]).join(", ") + " · IMAP IDLE: " + (comms.realtime_idle ? "on" : "off")),
+          h(
+            "div",
+            { className: "hl-form-row", style: { marginBottom: "6px" } },
+            h("span", null, "Stage 2 AI Header Triage (opt-in, From+Subject only)"),
+            h("button", {
+              type: "button",
+              className: "hl-btn" + (comms.llm_triage ? " primary" : ""),
+              disabled: busy,
+              onClick: function () { handleCommsTriage({ enabled: !comms.llm_triage }); },
+            }, comms.llm_triage ? "ON (cached)" : "OFF (0 tokens)")
+          ),
+          h(
+            "div",
+            { className: "hl-form-row", style: { marginBottom: "8px" } },
+            h("span", { className: "hl-card-detail" }, "Max uncached calls/scan (cached: " + String(comms.triage_cache_count || 0) + ")"),
+            h(
+              "div",
+              { className: "hl-actions-row" },
+              h("input", {
+                className: "hl-input",
+                type: "number",
+                min: 1,
+                max: 20,
+                style: { width: "70px" },
+                value: triageCapInput,
+                onChange: function (e) { setTriageCapInput(e.target.value); },
+              }),
+              h("button", {
+                type: "button",
+                className: "hl-btn",
+                disabled: busy,
+                onClick: function () { handleCommsTriage({ max_per_scan: parseInt(triageCapInput, 10) || 5 }); },
+              }, "Save")
+            )
+          ),
+          h("div", { className: "hl-card-detail", style: { marginBottom: "14px" } }, "Runs only on ambiguous unread human emails (never bodies, never bulk/promo). Pin a dedicated model via auxiliary.lookout_mail_triage."),
           h(
             "div",
             { className: "hl-inline-form" },

@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-lookout
-version: "0.9.0"
+version: "0.9.1"
 label: "Hermes Lookout"
 description: >-
   Zero-residue, 0-token proactivity guard, anti-noise cron delivery gate, and

@@ -61,6 +61,7 @@ function createLookoutComponents(ctx) {
     const [limitInput, setLimitInput] = useState('5')
     const [vipInput, setVipInput] = useState('')
     const [ignoreInput, setIgnoreInput] = useState('')
+    const [triageCapInput, setTriageCapInput] = useState('5')
     const [cals, setCals] = useState(null)
     const [warmup, setWarmup] = useState(null)
 
@@ -80,6 +81,9 @@ function createLookoutComponents(ctx) {
             setQuietInput(res.lookout.quiet_hours || 'off')
             setTtlInput(String(res.lookout.proposal_expire_days ?? 7))
             setLimitInput(String(res.lookout.max_pushes_per_day ?? 5))
+          }
+          if (res && res.comms) {
+            setTriageCapInput(String(res.comms.max_llm_triage_per_scan ?? 5))
           }
         })
         .catch((err) => {
@@ -130,6 +134,9 @@ function createLookoutComponents(ctx) {
         }),
       )
     }
+
+    const commsTriage = (patch) =>
+      mutate(() => ctx.rest('/comms/triage', { method: 'POST', body: patch }))
 
     const forgetDecline = (id) =>
       mutate(() => ctx.rest(`/declines/${id}`, { method: 'DELETE' }))
@@ -288,7 +295,7 @@ function createLookoutComponents(ctx) {
                 jsx('div', {
                   className: 'text-[11px] text-(--ui-text-tertiary)',
                   children: comms.installed
-                    ? `IDLE ${comms.realtime_idle ? 'on' : 'off'} · VIP ${(comms.vip_senders || []).length}`
+                    ? `IDLE ${comms.realtime_idle ? 'on' : 'off'} · AI ${comms.llm_triage ? 'on' : 'off'} · VIP ${(comms.vip_senders || []).length}`
                     : 'Optional companion',
                 }),
               ],
@@ -655,7 +662,54 @@ function createLookoutComponents(ctx) {
               jsxs('div', {
                 className: 'flex flex-col gap-2.5 rounded-lg border border-(--ui-border) p-4 text-xs',
                 children: [
-                  jsx('div', { className: 'font-semibold text-sm', children: 'Google Calendars (Read-Only)' }),
+                  jsx('div', { className: 'font-semibold text-sm', children: 'Stage 2 AI Header Triage & Calendars' }),
+                  jsxs('div', {
+                    className: 'flex items-center justify-between gap-2',
+                    children: [
+                      jsx('span', { children: 'Opt-in AI Header Triage (From + Subject)' }),
+                      jsx('button', {
+                        type: 'button',
+                        className: comms.llm_triage ? btnPrimary : btnBase,
+                        disabled: busy,
+                        onClick: () => commsTriage({ enabled: !comms.llm_triage }),
+                        children: comms.llm_triage ? 'ON (cached)' : 'OFF (0 tokens)',
+                      }),
+                    ],
+                  }),
+                  jsxs('div', {
+                    className: 'flex items-center justify-between gap-2',
+                    children: [
+                      jsx('span', {
+                        className: 'text-(--ui-text-tertiary)',
+                        children: `Max uncached/scan (cached: ${comms.triage_cache_count || 0})`,
+                      }),
+                      jsxs('div', {
+                        className: 'flex gap-1.5',
+                        children: [
+                          jsx('input', {
+                            type: 'number',
+                            min: 1,
+                            max: 20,
+                            className: 'w-16 rounded border border-(--ui-border) bg-transparent px-2 py-1 text-xs',
+                            value: triageCapInput,
+                            onChange: (e) => setTriageCapInput(e.target.value),
+                          }),
+                          jsx('button', {
+                            type: 'button',
+                            className: btnBase,
+                            disabled: busy,
+                            onClick: () => commsTriage({ max_per_scan: parseInt(triageCapInput, 10) || 5 }),
+                            children: 'Save',
+                          }),
+                        ],
+                      }),
+                    ],
+                  }),
+                  jsx('div', {
+                    className: 'text-[11px] text-(--ui-text-tertiary)',
+                    children: 'Headers-only (never bodies, never bulk/promo). Pin a dedicated model under auxiliary.lookout_mail_triage.',
+                  }),
+                  jsx('div', { className: 'mt-1 font-semibold text-sm', children: 'Google Calendars (Read-Only)' }),
                   jsx('div', {
                     className: 'text-(--ui-text-tertiary)',
                     children: `Active: ${(comms.calendar_ids || ['primary']).join(', ')}`,

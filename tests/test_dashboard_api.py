@@ -196,6 +196,22 @@ class TestLookoutDashboardApi(unittest.TestCase):
         self.assertNotIn("doctor@clinic.example", ov3["comms"]["vip_senders"])
         self.assertEqual(ov3["comms"]["calendar_ids"], ["primary"])
 
+        # Toggle Stage 2 opt-in AI header triage & per-scan cap
+        self.assertFalse(ov3["comms"]["llm_triage"])
+        res_tr = svc.update_comms_triage(enabled=True, max_per_scan=8)
+        self.assertTrue(res_tr["ok"])
+        self.assertTrue(res_tr["llm_triage"])
+        self.assertEqual(res_tr["max_llm_triage_per_scan"], 8)
+        ov4 = svc.get_overview()
+        self.assertTrue(ov4["comms"]["llm_triage"])
+        self.assertEqual(ov4["comms"]["max_llm_triage_per_scan"], 8)
+        with self.assertRaises(ValueError):
+            svc.update_comms_triage(max_per_scan=0)
+        with self.assertRaises(ValueError):
+            svc.update_comms_triage(max_per_scan=99)
+        svc.update_comms_triage(enabled=False)
+        self.assertFalse(svc.get_overview()["comms"]["llm_triage"])
+
         # Foreign config keys & SOUL.md untouched!
         raw_after = dash_api.yaml.safe_load((self.home / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(raw_after["model"]["default"], "local-test-model")
