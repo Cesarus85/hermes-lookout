@@ -11,4 +11,4 @@ description: >-
   (starts safely in shadow mode).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
-    ref: "PENDING_LOOKOUT_080_SHA"
+    ref: "d0386eacfda94da754148e41d940ade970cf2a5d"
