@@ -1,24 +1,26 @@
 manifest_version: 2
-name: hermes-proactive
-version: "0.6.2"
-label: "Hermes Proactive"
+name: hermes-lookout
+version: "0.7.0"
+label: "Hermes Lookout"
 description: >-
-  All-in-one, cleanly toggleable proactivity layer for Hermes Agent based on
-  NousResearch/hermes-agent#158538. Adds evaluated conversational scheduling
+  Zero-residue, 0-token proactivity guard, anti-noise cron delivery gate, and
+  read-only background radar for Hermes Agent. Adds conversational scheduling
   guidance, duplicate/decline memory, local-model phantom-schedule detection,
-  and an anti-noise delivery gate (repeat suppression, quiet hours, per-target
-  daily budget with held digests) for agent-backed cron runs. Starts in
-  non-intrusive shadow mode, never mutates SOUL.md, MEMORY.md, cron/jobs.json,
-  or foreign config keys, and leaves profiles pristine on disable or teardown.
+  adaptive silence backoff, self-cleaning inbox (TTL + auto-resolve), and
+  natural-language inbox management without ever touching SOUL.md, MEMORY.md,
+  cron/jobs.json, or foreign config keys.
 author: "Stefan Maier (Cesarus85)"
 license: MIT
 requires_hermes: ">=0.23.0"
 kind: standalone
 tags:
   - proactivity
+  - lookout
   - cron
   - automation
   - anti-noise
+provides_tools:
+  - lookout_inbox
 provides_hooks:
   - on_session_start
   - pre_llm_call
@@ -40,4 +42,4 @@ config_schema:
     description: "Anti-noise gate for agent-backed cron runs (daily budget, quiet hours, repeat suppression)."
   background_radar:
     type: object
-    description: "Opt-in, strictly read-only background scanner via ctx.register_idle_task (cron_health, recent_sessions, optional read-only MCP allowlist)."
+    description: "Opt-in, strictly read-only background radar via ctx.register_idle_task (cron_health, recent_sessions, markdown_tasks, adaptive_silence, proposal_expire_days, optional read-only MCP allowlist)."

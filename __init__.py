@@ -1,10 +1,11 @@
-"""hermes-proactive — All-in-one, cleanly toggleable proactivity plugin for Hermes Agent.
+"""hermes-lookout — Zero-residue, 0-token proactivity guard, anti-noise delivery gate,
+and read-only background radar for Hermes Agent.
 
 Zero-residue contract:
 - Never mutates SOUL.md, MEMORY.md, USER.md, cron/jobs.json, state.db, or foreign config keys.
-- All runtime hooks, commands, and system-prompt sections live purely in memory and are
+- All runtime hooks, tools, commands, and system-prompt sections live purely in memory and are
   torn down automatically on plugin disable/unload.
-- All persistent plugin data lives exclusively under ``<HERMES_HOME>/plugin-data/hermes-proactive/``.
+- All persistent plugin data lives exclusively under ``<HERMES_HOME>/plugin-data/hermes-lookout/``.
 """
 
 from __future__ import annotations
@@ -18,8 +19,14 @@ from .config import ProactiveConfig, read_config_from_ctx
 from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
+from .tools import (
+    LOOKOUT_INBOX_SCHEMA,
+    LOOKOUT_INBOX_TOOL_NAME,
+    LOOKOUT_TOOLSET_NAME,
+    build_lookout_inbox_handler,
+)
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 
 def _start_deferred_push_flusher(
@@ -28,13 +35,7 @@ def _start_deferred_push_flusher(
     *,
     interval_seconds: float = 300.0,
 ) -> threading.Thread:
-    """Lightweight daemon thread flushing quiet-hours-deferred and snoozed pushes promptly (0 tokens).
-
-    When a finding arrives during quiet hours (e.g. 05:52) or is snoozed by the user,
-    it stays in ``proposals`` with ``notified_at IS NULL``. Instead of waiting up to 12 hours
-    for the next ``radar`` idle tick, this flusher checks every 5 minutes and delivers promptly
-    as soon as quiet hours / snooze expire.
-    """
+    """Lightweight daemon thread flushing quiet-hours-deferred and snoozed pushes promptly (0 tokens)."""
     def _loop() -> None:
         while not stop_event.wait(max(30.0, float(interval_seconds))):
             try:
@@ -42,7 +43,7 @@ def _start_deferred_push_flusher(
             except Exception:
                 pass
 
-    t = threading.Thread(target=_loop, name="hermes-proactive-push-flusher", daemon=True)
+    t = threading.Thread(target=_loop, name="hermes-lookout-push-flusher", daemon=True)
     t.start()
     return t
 
@@ -68,6 +69,9 @@ def register(ctx: Any) -> None:
 
     def _set_notify_limit(limit: int) -> None:
         ctx.set_config("background_radar.max_pushes_per_day", int(limit))
+
+    def _set_adaptive_silence(enabled: bool) -> None:
+        ctx.set_config("background_radar.adaptive_silence", bool(enabled))
 
     def _set_quiet_hours(raw: str) -> None:
         ctx.set_config("delivery_gate.quiet_hours", str(raw))
@@ -171,6 +175,7 @@ def register(ctx: Any) -> None:
         set_notify_enabled=_set_notify_enabled,
         set_notify_channel=_set_notify_channel,
         set_notify_limit=_set_notify_limit,
+        set_adaptive_silence=_set_adaptive_silence,
         set_quiet_hours=_set_quiet_hours,
         set_proposal_expire_days=_set_proposal_expire_days,
         set_desktop_nudge=_set_desktop_nudge,
@@ -210,7 +215,6 @@ def register(ctx: Any) -> None:
                 platform=platform,
             )
         except Exception:
-            # Fail open: never break or withhold user replies on unexpected plugin errors.
             return None
 
     def _on_session_start(*, session_id: str = "", platform: str = "", **kwargs: Any) -> None:
@@ -227,10 +231,14 @@ def register(ctx: Any) -> None:
         try:
             if _in_cron() or _delegated_child():
                 return None
+            eff_platform = platform or _surface()
+            # Any real user turn resets adaptive silence backoff
+            if (user_message or "").strip() and not (user_message or "").strip().startswith("[hermes-lookout"):
+                radar.on_user_interaction(platform=eff_platform)
             return radar.on_pre_llm_call_desktop_nudge(
                 session_id=session_id,
                 user_message=user_message,
-                platform=platform or _surface(),
+                platform=eff_platform,
             )
         except Exception:
             return None
@@ -243,21 +251,31 @@ def register(ctx: Any) -> None:
     ctx.register_hook("transform_llm_output", _on_transform_llm_output, hold_stream=False)
     ctx.register_hook("on_session_end", guard.on_session_end)
 
-    # 3. Interactive slash command (/proact avoids built-in /proactive alias) & CLI subcommand
+    # 3. Natural-language agent tool (strictly local to plugin-data & plugin config)
+    if hasattr(ctx, "register_tool"):
+        ctx.register_tool(
+            name=LOOKOUT_INBOX_TOOL_NAME,
+            toolset=LOOKOUT_TOOLSET_NAME,
+            schema=LOOKOUT_INBOX_SCHEMA,
+            handler=build_lookout_inbox_handler(controller),
+            description=LOOKOUT_INBOX_SCHEMA["description"],
+        )
+
+    # 4. Interactive slash command (/lookout) & CLI subcommand (hermes lookout)
     ctx.register_command(
-        "proact",
+        "lookout",
         controller.handle_slash,
-        description="Control hermes-proactive (status, mode, inbox, quiet, scan, radar, notify, car, declines, repeats, budget, audit, doctor)",
-        args_hint="[status|mode|inbox|quiet|scan|radar|notify|car|declines|repeats|budget|audit|doctor]",
+        description="Control hermes-lookout (status, mode, inbox, quiet, scan, radar, notify, car, funnel, declines, repeats, budget, audit, doctor)",
+        args_hint="[status|mode|inbox|quiet|scan|radar|notify|car|funnel|declines|repeats|budget|audit|doctor]",
     )
     ctx.register_cli_command(
-        "proactive",
-        help="Manage hermes-proactive (status, mode, inbox, quiet, scan, radar, notify, car, doctor, audit, teardown)",
+        "lookout",
+        help="Manage hermes-lookout (status, mode, inbox, quiet, scan, radar, notify, car, funnel, doctor, audit, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )
 
-    # 4. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
+    # 5. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
     stop_event = threading.Event()
     if hasattr(ctx, "register_idle_task"):
         init_cfg = _get_config().background_radar
@@ -270,21 +288,20 @@ def register(ctx: Any) -> None:
         )
         _start_deferred_push_flusher(radar, stop_event, interval_seconds=300.0)
 
-    # 4b. Subscribe to companion plugin findings (e.g. hermes-proactive-comms mail/calendar).
-    # Note: Hermes's plugin event bus invokes subscribers via ``callback(**payload)``
-    # (hermes_cli/plugins_dispatch.py), so we accept both unpacked kwargs and nested dicts.
+    # 5b. Subscribe to companion plugin findings & auto-resolve events.
     if hasattr(ctx, "subscribe"):
-        def _on_external_finding(*args: Any, **kwargs: Any) -> None:
-            payload: Optional[dict[str, Any]] = None
+        def _extract_payload(args: tuple[Any, ...], kwargs: dict[str, Any], keys: tuple[str, ...]) -> Optional[dict[str, Any]]:
             if isinstance(kwargs.get("payload"), dict):
-                payload = kwargs["payload"]
-            elif kwargs and ("title" in kwargs or "fingerprint" in kwargs):
-                payload = dict(kwargs)
-            else:
-                for arg in reversed(args):
-                    if isinstance(arg, dict):
-                        payload = arg
-                        break
+                return kwargs["payload"]
+            if kwargs and any(k in kwargs for k in keys):
+                return dict(kwargs)
+            for arg in reversed(args):
+                if isinstance(arg, dict):
+                    return arg
+            return None
+
+        def _on_external_finding(*args: Any, **kwargs: Any) -> None:
+            payload = _extract_payload(args, kwargs, ("title", "fingerprint"))
             if isinstance(payload, dict):
                 try:
                     radar.ingest_external_finding(payload, allow_push=True)
@@ -292,26 +309,17 @@ def register(ctx: Any) -> None:
                     pass
 
         def _on_external_resolve(*args: Any, **kwargs: Any) -> None:
-            payload: Optional[dict[str, Any]] = None
-            if isinstance(kwargs.get("payload"), dict):
-                payload = kwargs["payload"]
-            elif kwargs and ("fingerprints" in kwargs or "fingerprint" in kwargs):
-                payload = dict(kwargs)
-            else:
-                for arg in reversed(args):
-                    if isinstance(arg, dict):
-                        payload = arg
-                        break
+            payload = _extract_payload(args, kwargs, ("fingerprints", "fingerprint"))
             if isinstance(payload, dict):
                 try:
                     radar.resolve_external_findings(payload)
                 except Exception:
                     pass
 
-        ctx.subscribe("hermes-proactive-comms:finding", _on_external_finding)
-        ctx.subscribe("hermes-proactive-comms:resolve", _on_external_resolve)
+        ctx.subscribe("hermes-lookout-comms:finding", _on_external_finding)
+        ctx.subscribe("hermes-lookout-comms:resolve", _on_external_resolve)
 
-    # 5. Clean teardown hook on plugin unload/disable
+    # 6. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
         stop_event.set()
         _clear_all_runtime()

@@ -30,7 +30,7 @@ from .normalize import (
 )
 from .store import ProactiveStore, format_timestamp
 
-PROACTIVE_GUIDANCE_SECTION_ID = "hermes-proactive.scheduling-guidance"
+PROACTIVE_GUIDANCE_SECTION_ID = "hermes-lookout.scheduling-guidance"
 
 # Evaluated guidance derived from NousResearch/hermes-agent#158538 (AtlasOmnia / Cesarus85 findings).
 PROACTIVE_GUIDANCE_TEXT = (
@@ -532,13 +532,13 @@ class ConversationGuard:
 
         if is_dangling:
             notice = (
-                "\n\n> **Note (hermes-proactive):** The announced job was **not** created in "
+                "\n\n> **Note (hermes-lookout):** The announced job was **not** created in "
                 "this turn (the model stopped before calling `cronjob_manage`). Reply "
                 "\"continue\" or retry the step."
             )
         else:
             notice = (
-                "\n\n> **Note (hermes-proactive):** No scheduled job was actually saved in Hermes "
+                "\n\n> **Note (hermes-lookout):** No scheduled job was actually saved in Hermes "
                 "during this turn (`cronjob_manage` was not executed). Check `/cron list` or ask "
                 "again if you want me to create it."
             )

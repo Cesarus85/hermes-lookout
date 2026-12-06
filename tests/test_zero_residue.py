@@ -1,7 +1,7 @@
 """End-to-end Zero-Residue & Clean-Rollback verification test.
 
 Simulates a full Hermes profile directory (SOUL.md, MEMORY.md, USER.md, config.yaml,
-cron/jobs.json, state.db), runs hermes-proactive through register -> shadow -> suggest
+cron/jobs.json, state.db), runs hermes-lookout through register -> shadow -> suggest
 -> slash commands -> cron deliveries -> disable/unload -> teardown --purge, and asserts
 that EVERY pre-existing profile file is byte-for-byte identical and ZERO plugin files
 remain on disk.
@@ -31,6 +31,7 @@ class FakePluginContext:
         self.prompt_sections: dict = {}
         self.commands: dict = {}
         self.cli_commands: dict = {}
+        self.tools: dict = {}
         self.idle_tasks: dict = {}
         self.unload_callbacks: list = []
         self.cron_exec = None
@@ -66,6 +67,9 @@ class FakePluginContext:
     def register_cli_command(self, name, help="", setup_fn=None, handler_fn=None, description=""):
         self.cli_commands[name] = (setup_fn, handler_fn)
 
+    def register_tool(self, name, toolset, schema, handler, **kwargs):
+        self.tools[name] = (toolset, schema, handler, kwargs)
+
     def register_idle_task(self, name, fn, *, interval_hours, min_idle_hours=2.0, first_run="defer"):
         self.idle_tasks[name] = (fn, interval_hours, min_idle_hours, first_run)
 
@@ -79,6 +83,7 @@ class FakePluginContext:
         self.prompt_sections.clear()
         self.commands.clear()
         self.cli_commands.clear()
+        self.tools.clear()
         self.idle_tasks.clear()
         self.unload_callbacks.clear()
 
@@ -123,13 +128,18 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 self.assertFalse(transform_entries[0][1], "hold_stream must be False to keep streaming intact")
 
                 # 1. Start in shadow mode: system prompt is empty, pre_tool_call is non-intrusive
-                prompt_fn = ctx.prompt_sections["hermes-proactive.scheduling-guidance"][0]
+                prompt_fn = ctx.prompt_sections["hermes-lookout.scheduling-guidance"][0]
                 self.assertEqual(prompt_fn({"platform": "telegram"}), "")
 
                 pre_tool = ctx.hooks["pre_tool_call"][0][0]
                 post_approval = ctx.hooks["post_approval_response"][0][0]
                 transform = ctx.hooks["transform_llm_output"][0][0]
-                slash = ctx.commands["proact"]
+                slash = ctx.commands["lookout"]
+                self.assertIn("lookout_inbox", ctx.tools)
+                tool_handler = ctx.tools["lookout_inbox"][2]
+                tool_status = json.loads(tool_handler({"action": "status"}))
+                self.assertTrue(tool_status["ok"])
+                self.assertIn("hermes-lookout", tool_status["message"])
 
                 # Trigger shadow log
                 self.assertIsNone(
@@ -145,7 +155,7 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 self.assertIn("suggest", reply)
                 self.assertIn("Proactive scheduling rules", prompt_fn({"platform": "telegram"}))
 
-                # Trigger approval fallback + explicit denial -> writes to plugin-data/hermes-proactive/ledger.db
+                # Trigger approval fallback + explicit denial -> writes to plugin-data/hermes-lookout/ledger.db
                 verdict = pre_tool(
                     tool_name="cronjob_manage",
                     args={"action": "create", "name": "Test Watch", "schedule": "every 1h", "prompt": "Check feed"},
@@ -165,8 +175,8 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 self.assertIsNotNone(rewritten)
                 self.assertIn("No scheduled job", rewritten)
 
-                # Confirm plugin data exists ONLY under plugin-data/hermes-proactive
-                plugin_dir = home / "plugin-data" / "hermes-proactive"
+                # Confirm plugin data exists ONLY under plugin-data/hermes-lookout
+                plugin_dir = home / "plugin-data" / "hermes-lookout"
                 self.assertTrue((plugin_dir / "ledger.db").is_file())
 
                 # Verify idle task and pre_llm_call were registered cleanly in memory
@@ -177,7 +187,7 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 self.assertIn("Read-Only Radar Scan", slash("scan"))
 
                 # Verify status & doctor & audit commands work
-                self.assertIn("hermes-proactive", slash("status"))
+                self.assertIn("hermes-lookout", slash("status"))
                 self.assertIn("foreign_files_mutated:  none", slash("doctor"))
                 self.assertIn("duplicate_veto_shadow", slash("audit"))
 
@@ -187,12 +197,13 @@ class TestZeroResidueLifecycle(unittest.TestCase):
 
                 # 4. Run CLI teardown --purge + simulate plugin unload
                 import argparse
-                setup_fn, handler_fn = ctx.cli_commands["proactive"]
+                setup_fn, handler_fn = ctx.cli_commands["lookout"]
                 parser = argparse.ArgumentParser()
                 setup_fn(parser)
                 ns = parser.parse_args(["teardown", "--purge"])
                 self.assertEqual(handler_fn(ns), 0)
                 ctx.simulate_unload()
+                self.assertEqual(ctx.tools, {})
 
                 # Remove empty parent plugin-data dir if empty (Hermes creates plugin-data root)
                 if (home / "plugin-data").is_dir() and not any((home / "plugin-data").iterdir()):

@@ -1,5 +1,5 @@
 """Pure-stdlib normalization, fingerprinting, read-only cron snapshot, and
-phantom-schedule claim detection for hermes-proactive.
+phantom-schedule claim detection for hermes-lookout.
 
 Zero imports of private Hermes core modules: ``cron/jobs.json`` is only read
 with plain ``json.loads`` (never locked, never written).

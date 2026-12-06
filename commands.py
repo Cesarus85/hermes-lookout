@@ -1,4 +1,4 @@
-"""Module 4: In-session slash command (/proact) and CLI subcommand (hermes proactive),
+"""Module 4: In-session slash command (/lookout) and CLI subcommand (hermes lookout),
 including clean zero-residue teardown.
 """
 
@@ -69,7 +69,7 @@ def parse_snooze_until(spec: str, now_dt: datetime) -> Optional[datetime]:
 
 
 class ProactiveController:
-    """Handles ``/proact`` slash commands and ``hermes proactive`` CLI subcommands."""
+    """Handles ``/lookout`` slash commands and ``hermes lookout`` CLI subcommands."""
 
     def __init__(
         self,
@@ -84,6 +84,7 @@ class ProactiveController:
         set_notify_enabled: Optional[Callable[[bool], None]] = None,
         set_notify_channel: Optional[Callable[[str], None]] = None,
         set_notify_limit: Optional[Callable[[int], None]] = None,
+        set_adaptive_silence: Optional[Callable[[bool], None]] = None,
         set_quiet_hours: Optional[Callable[[str], None]] = None,
         set_proposal_expire_days: Optional[Callable[[int], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
@@ -103,6 +104,7 @@ class ProactiveController:
         self._set_notify_enabled = set_notify_enabled
         self._set_notify_channel = set_notify_channel
         self._set_notify_limit = set_notify_limit
+        self._set_adaptive_silence = set_adaptive_silence
         self._set_quiet_hours = set_quiet_hours
         self._set_proposal_expire_days = set_proposal_expire_days
         self._set_desktop_nudge = set_desktop_nudge
@@ -112,7 +114,7 @@ class ProactiveController:
         self._native_cards_detector = native_cards_detector
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
 
-    # ── Slash command (/proact) ───────────────────────────────────────────
+    # ── Slash command (/lookout) ──────────────────────────────────────────
 
     def handle_slash(self, raw_args: str = "", **_kwargs: Any) -> str:
         tokens = [t for t in (raw_args or "").strip().split() if t]
@@ -177,10 +179,10 @@ class ProactiveController:
         if new_mode == "off":
             self._on_clear_runtime()
             return (
-                "hermes-proactive is now **`off`** (all hooks inactive, profile untouched). "
-                "For full removal: `hermes proactive teardown --purge` + `hermes plugins remove hermes-proactive`."
+                "hermes-lookout is now **`off`** (all hooks inactive, profile untouched). "
+                "For full removal: `hermes lookout teardown --purge` + `hermes plugins remove hermes-lookout`."
             )
-        return f"hermes-proactive mode for profile `{self._profile_name_provider()}` set to: **`{new_mode}`**."
+        return f"hermes-lookout mode for profile `{self._profile_name_provider()}` set to: **`{new_mode}`**."
 
     def _handle_declines(self, args: list[str]) -> str:
         if not args or args[0].lower() == "list":
@@ -201,7 +203,7 @@ class ProactiveController:
         if action == "clear":
             count = self._store.clear_declines()
             return f"Cleared {count} remembered decline(s)."
-        return "Usage: `/proact declines [list | forget <id> | clear]`"
+        return "Usage: `/lookout declines [list | forget <id> | clear]`"
 
     def _handle_repeats(self, args: list[str]) -> str:
         if not args or args[0].lower() == "list":
@@ -217,7 +219,7 @@ class ProactiveController:
             job_id = args[1] if len(args) >= 2 else None
             count = self._store.reset_repeat_streak(job_id)
             return f"Reset repeat streak ({count} entry/entries)."
-        return "Usage: `/proact repeats [list | reset [job_id]]`"
+        return "Usage: `/lookout repeats [list | reset [job_id]]`"
 
     def _handle_budget(self, args: list[str]) -> str:
         day_start = local_day_start_timestamp()
@@ -247,7 +249,7 @@ class ProactiveController:
             cur = cfg.quiet_hours.raw if cfg.quiet_hours else "off"
             return (
                 f"Current quiet hours: **`{cur}`**.\n"
-                "Usage: `/proact quiet <HH:MM-HH:MM>` (e.g. `23:00-07:00`) or `/proact quiet off`."
+                "Usage: `/lookout quiet <HH:MM-HH:MM>` (e.g. `23:00-07:00`) or `/lookout quiet off`."
             )
         if self._set_quiet_hours is None:
             return "Quiet hours configuration is not available in this runtime."
@@ -272,7 +274,7 @@ class ProactiveController:
             return (
                 f"Background Radar: `{'on' if cfg.enabled else 'off'}` "
                 f"(sources: `{', '.join(cfg.sources) or '-'}`, interval: `{cfg.interval_hours}h`). "
-                "Usage: `/proact radar on|off` or `/proact scan`."
+                "Usage: `/lookout radar on|off` or `/lookout scan`."
             )
         if self._set_radar_enabled is None:
             return "Radar toggle is not configured in this runtime."
@@ -290,7 +292,7 @@ class ProactiveController:
                 f"API/Voice session scanning (e.g. CarPlay / `api_server`) in Background Radar: `{'on' if cfg.scan_api_sessions else 'off'}`.\n"
                 "API/voice surfaces themselves stay 100% passive (zero cards or interruptions); when `on`, "
                 "only the read-only radar scans open commitments from those sessions and surfaces them calmly later.\n"
-                "Usage: `/proact car on|off`"
+                "Usage: `/lookout car on|off`"
             )
         if self._set_car_scan is None:
             return "API session scan toggle is not configured in this runtime."
@@ -308,8 +310,8 @@ class ProactiveController:
             if not current:
                 return (
                     "No multi-profile funnel active (only this profile is scanned).\n"
-                    "Usage: `/proact funnel add <profile>` | `remove <profile>` | `clear` "
-                    "(e.g. `/proact funnel add work` — strictly read-only, never writes to peer profiles)."
+                    "Usage: `/lookout funnel add <profile>` | `remove <profile>` | `clear` "
+                    "(e.g. `/lookout funnel add work` — strictly read-only, never writes to peer profiles)."
                 )
             lines = [f"**Multi-Profile Funnel (read-only → profile `{self._profile_name_provider()}`):**"]
             for peer in current:
@@ -347,7 +349,7 @@ class ProactiveController:
             self._set_aggregate_profiles(updated)
             return f"Removed profile **`{peer}`** from the funnel."
 
-        return "Usage: `/proact funnel [list | add <profile> | remove <profile> | clear]`"
+        return "Usage: `/lookout funnel [list | add <profile> | remove <profile> | clear]`"
 
     def _handle_notify(self, args: list[str]) -> str:
         cfg = self._get_config().background_radar
@@ -373,7 +375,7 @@ class ProactiveController:
                 cur_label = "unlimited" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/day"
                 return (
                     f"Current radar push limit: `{cur_label}` "
-                    "(usage: `/proact notify limit <0..100>`, where `0` = unlimited)."
+                    "(usage: `/lookout notify limit <0..100>`, where `0` = unlimited)."
                 )
             if self._set_notify_limit is None:
                 return "Push limit setting is not configured."
@@ -383,9 +385,21 @@ class ProactiveController:
             self._set_notify_limit(val)
             label = "unlimited" if val == 0 else f"{val}/day"
             return f"Radar push limit set to: **`{label}`**."
+        if sub == "adaptive":
+            if len(args) < 2 or args[1].lower() not in {"on", "off"}:
+                unanswered, _ = self._store.get_adaptive_push_state()
+                return (
+                    f"Adaptive silence backoff: `{'on' if cfg.adaptive_silence else 'off'}` "
+                    f"(unanswered pushes: `{unanswered}`). Usage: `/lookout notify adaptive on|off`"
+                )
+            if self._set_adaptive_silence is None:
+                return "Adaptive silence setting is not configured."
+            enabled = args[1].lower() == "on"
+            self._set_adaptive_silence(enabled)
+            return f"Adaptive silence backoff is now **`{'on' if enabled else 'off'}`**."
         if sub == "desktop":
             if len(args) < 2 or args[1].lower() not in {"on", "off"}:
-                return f"Interactive Desktop/App nudge on next chat: `{'on' if cfg.desktop_nudge_on_chat else 'off'}` (usage: `/proact notify desktop on|off`)."
+                return f"Interactive Desktop/App nudge on next chat: `{'on' if cfg.desktop_nudge_on_chat else 'off'}` (usage: `/lookout notify desktop on|off`)."
             if self._set_desktop_nudge is None:
                 return "Desktop nudge setting is not configured."
             enabled = args[1].lower() == "on"
@@ -396,29 +410,31 @@ class ProactiveController:
             target_str = f"{target['platform']}" if target else "not detected"
             perm = "granted" if self._gateway_injection_allowed() else "not granted yet"
             limit_label = "unlimited" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/day"
+            unanswered, _ = self._store.get_adaptive_push_state()
             return (
                 f"Active radar notifications: `{'on' if cfg.notify_via_gateway else 'off'}` "
                 f"(channel: `{cfg.notify_channel}`, home channel: `{target_str}`, "
                 f"desktop nudge: `{'on' if cfg.desktop_nudge_on_chat else 'off'}`, "
+                f"adaptive silence: `{'on' if cfg.adaptive_silence else 'off'}` [unanswered={unanswered}], "
                 f"limit: `{limit_label}`, gateway permission: `{perm}`).\n"
-                "Usage: `/proact notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off>`"
+                "Usage: `/lookout notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off> | adaptive <on|off>`"
             )
         if self._set_notify_enabled is None:
             return "Notify toggle is not configured in this runtime."
         enabled = sub == "on"
         self._set_notify_enabled(enabled)
         if not enabled:
-            return f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`off`** (findings stay quietly in `/proact inbox`)."
+            return f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`off`** (findings stay quietly in `/lookout inbox`)."
         if not self._gateway_injection_allowed():
             return (
                 "Active radar notifications are now **`on`** — to allow Hermes to proactively message your chat, "
-                "set `allow_gateway_injection: true` once under `plugins.entries.hermes-proactive` in `config.yaml`."
+                "set `allow_gateway_injection: true` once under `plugins.entries.hermes-lookout` in `config.yaml`."
             )
         limit_str = "unlimited" if cfg.max_pushes_per_day == 0 else f"max {cfg.max_pushes_per_day}/day"
         return (
             f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`on`** "
             f"(channel: `{cfg.notify_channel}`, {limit_str}, respecting quiet hours). "
-            "Run `/proact notify test` to verify delivery."
+            "Run `/lookout notify test` to verify delivery."
         )
 
     def _handle_inbox(self, args: list[str]) -> str:
@@ -434,7 +450,7 @@ class ProactiveController:
                 cur = "off" if cfg_days <= 0 else f"{cfg_days} days"
                 return (
                     f"Automatic inbox expiration (TTL): **`{cur}`** "
-                    "(usage: `/proact inbox ttl <1..365>` or `/proact inbox ttl off`)."
+                    "(usage: `/lookout inbox ttl <1..365>` or `/lookout inbox ttl off`)."
                 )
             if self._set_proposal_expire_days is None:
                 return "Inbox TTL configuration is not available in this runtime."
@@ -455,8 +471,8 @@ class ProactiveController:
         if action == "snooze":
             if len(args) < 3 or not args[1].isdigit():
                 return (
-                    "Usage: `/proact inbox snooze <id> <30m|2h|1d|evening|tomorrow|HH:MM>` "
-                    "(e.g. `/proact inbox snooze 12 2h` or `/proact inbox snooze 12 tomorrow`)."
+                    "Usage: `/lookout inbox snooze <id> <30m|2h|1d|evening|tomorrow|HH:MM>` "
+                    "(e.g. `/lookout inbox snooze 12 2h` or `/lookout inbox snooze 12 tomorrow`)."
                 )
             pid = int(args[1])
             now_dt = self._now_provider()
@@ -491,14 +507,14 @@ class ProactiveController:
                     expire_days=cfg.conversation_guard.decline_expire_days,
                     reason="inbox_declined",
                 )
-                return f"Proposal `#{pid}` permanently declined and saved in `/proact declines`."
+                return f"Proposal `#{pid}` permanently declined and saved in `/lookout declines`."
             if action == "dismiss":
                 return f"Proposal `#{pid}` dismissed."
             return (
                 f"Proposal `#{pid}` marked as accepted: **{updated['title']}**\n"
                 f"Recommended next step: {updated['suggested_action']}"
             )
-        return "Usage: `/proact inbox [list | accept <id> | snooze <id> <2h|tomorrow> | dismiss <id> | decline <id> | ttl <days|off> | clear]`"
+        return "Usage: `/lookout inbox [list | accept <id> | snooze <id> <2h|tomorrow> | dismiss <id> | decline <id> | ttl <days|off> | clear]`"
 
     def format_inbox(self) -> str:
         now_ts = int(self._now_provider().timestamp())
@@ -507,8 +523,8 @@ class ProactiveController:
             self._store.expire_stale_proposals(max_age_days=ttl_days, now_ts=now_ts)
         items = self._store.list_proposals(state="open", limit=20)
         if not items:
-            return "No open proposals in the inbox. Run `/proact scan` to trigger a read-only scan on demand."
-        lines = [f"**Proactive Inbox ({len(items)} open):**"]
+            return "No open proposals in the inbox. Run `/lookout scan` to trigger a read-only scan on demand."
+        lines = [f"**Lookout Inbox ({len(items)} open):**"]
         for it in items:
             ts = format_timestamp(int(it["created_at"]))
             snooze_ts = it.get("snooze_until")
@@ -517,13 +533,15 @@ class ProactiveController:
                 if snooze_ts and int(snooze_ts) > now_ts
                 else ""
             )
+            prio = str(it.get("priority") or "normal").lower()
+            prio_tag = " [HIGH]" if prio == "high" else ""
             lines.append(
-                f"- `#{it['id']}` [{it['source']}, {ts}] **{it['title']}**{snooze_tag}\n"
+                f"- `#{it['id']}` [{it['source']}, {ts}]{prio_tag} **{it['title']}**{snooze_tag}\n"
                 f"  - *Why:* {it['reason']}\n"
                 f"  - *Suggested:* {it['suggested_action']}"
             )
         lines.append(
-            "Actions: `/proact inbox accept <id>` | `snooze <id> <30m|2h|1d|evening|tomorrow>` | `dismiss <id>` | `decline <id>`"
+            "Actions: `/lookout inbox accept <id>` | `snooze <id> <30m|2h|1d|evening|tomorrow>` | `dismiss <id>` | `decline <id>`"
         )
         return "\n".join(lines)
 
@@ -563,7 +581,7 @@ class ProactiveController:
         )
         ttl_label = "off" if cfg.background_radar.proposal_expire_days <= 0 else f"{cfg.background_radar.proposal_expire_days}d"
         return "\n".join([
-            f"**hermes-proactive** (profile `{self._profile_name_provider()}`)",
+            f"**hermes-lookout** (profile `{self._profile_name_provider()}`)",
             f"- Mode: `{cfg.mode}`",
             f"- Conversation Guard: `{'on' if cfg.conversation_guard.enabled else 'off'}` "
             f"(guidance={cfg.conversation_guard.inject_guidance}, "
@@ -573,6 +591,7 @@ class ProactiveController:
             f"- Background Radar (read-only): `{'on' if cfg.background_radar.enabled else 'off'}` "
             f"(sources={radar_sources}{funnel_part}, api_sessions={'on' if cfg.background_radar.scan_api_sessions else 'off'}, "
             f"interval={cfg.background_radar.interval_hours}h, inbox_ttl={ttl_label}, "
+            f"adaptive={'on' if cfg.background_radar.adaptive_silence else 'off'}, "
             f"push={'on' if cfg.background_radar.notify_via_gateway else 'off'}/{cfg.background_radar.notify_channel}, "
             f"desktop_nudge={'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'})",
             f"- Open inbox items: `{stats['open_proposals']}` | Remembered declines: `{stats['active_declines']}` "
@@ -600,14 +619,16 @@ class ProactiveController:
         gw_perm = "allowed" if self._gateway_injection_allowed() else "not granted (set allow_gateway_injection: true)"
         desktop_sid = self._radar.active_desktop_session_id() if self._radar else None
         ttl_label = "off" if cfg.background_radar.proposal_expire_days <= 0 else f"{cfg.background_radar.proposal_expire_days}d"
+        unanswered, _ = self._store.get_adaptive_push_state()
         lines = [
-            f"hermes-proactive doctor (profile: {self._profile_name_provider()})",
+            f"hermes-lookout doctor (profile: {self._profile_name_provider()})",
             f"  mode:                   {cfg.mode}",
             f"  data_dir:               {data_dir} (isolated plugin-data)",
             f"  native_schedule_cards:  {'detected (PR #158289)' if native_cards else 'not present (using plugin approval fallback)'}",
             f"  radar_vaults_readonly:  {', '.join(vaults) if vaults else 'none'}",
             f"  scan_api_sessions:      {'on (read-only)' if cfg.background_radar.scan_api_sessions else 'off'}",
             f"  inbox_auto_ttl:         {ttl_label}",
+            f"  adaptive_silence:       {'on' if cfg.background_radar.adaptive_silence else 'off'} (unanswered_pushes={unanswered})",
             f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (channel={cfg.background_radar.notify_channel}, target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
             f"  desktop_on_chat_nudge:  {'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'} (active_desktop_session={'yes' if desktop_sid else 'none'})",
             f"  gateway_injection:      {gw_perm}",
@@ -618,7 +639,7 @@ class ProactiveController:
         return "\n".join(lines)
 
     def run_teardown(self, *, purge: bool = False) -> str:
-        """Reset runtime state and optionally purge ``plugin-data/hermes-proactive/``.
+        """Reset runtime state and optionally purge ``plugin-data/hermes-lookout/``.
 
         Never modifies ``cron/jobs.json``, ``SOUL.md``, ``MEMORY.md``, or foreign config keys.
         """
@@ -646,44 +667,44 @@ class ProactiveController:
         if purge:
             removed = self._store.purge_data_dir()
             if removed:
-                lines.append("- Isolated data directory `plugin-data/hermes-proactive/` deleted completely.")
+                lines.append("- Isolated data directory `plugin-data/hermes-lookout/` deleted completely.")
             else:
-                lines.append("- Data directory `plugin-data/hermes-proactive/` was already absent.")
+                lines.append("- Data directory `plugin-data/hermes-lookout/` was already absent.")
         else:
             lines.append(
-                "- Data directory kept (pass `--purge` to delete `plugin-data/hermes-proactive/` completely)."
+                "- Data directory kept (pass `--purge` to delete `plugin-data/hermes-lookout/` completely)."
             )
 
         lines.append(
             "- Next steps for zero-residue removal: "
-            "`hermes plugins disable hermes-proactive` or `hermes plugins remove hermes-proactive`."
+            "`hermes plugins disable hermes-lookout` or `hermes plugins remove hermes-lookout`."
         )
         return "\n".join(lines)
 
     def _format_help(self) -> str:
         return "\n".join([
-            "**`/proact` Commands:**",
-            "- `/proact status` — current status, counters & active settings",
-            "- `/proact mode <off|shadow|suggest|full>` — switch operating mode",
-            "- `/proact inbox [list|accept <id>|snooze <id> <2h|tomorrow>|dismiss <id>|decline <id>|ttl <days|off>|clear]` — manage radar proposals",
-            "- `/proact quiet [HH:MM-HH:MM|off]` — view or change quiet hours live",
-            "- `/proact scan` — run a read-only radar scan immediately",
-            "- `/proact radar <on|off>` — toggle periodic idle radar scanner",
-            "- `/proact notify <on|off|test|channel|limit|desktop>` — configure proactive notifications",
-            "- `/proact car <on|off>` — toggle read-only scanning of API/voice sessions",
-            "- `/proact funnel [list|add <profile>|remove <profile>|clear]` — read-only multi-profile triage funnel",
-            "- `/proact declines [list|forget <id>|clear]` — inspect or clear remembered declines",
-            "- `/proact repeats [list|reset [job_id]]` — inspect or reset cron repeat streaks",
-            "- `/proact budget [reset]` — view or reset daily delivery budget & held updates",
-            "- `/proact audit [N]` — show recent shadow/audit log entries",
-            "- `/proact doctor` — run diagnostics & inspect active seams",
+            "**`/lookout` Commands:**",
+            "- `/lookout status` — current status, counters & active settings",
+            "- `/lookout mode <off|shadow|suggest|full>` — switch operating mode",
+            "- `/lookout inbox [list|accept <id>|snooze <id> <2h|tomorrow>|dismiss <id>|decline <id>|ttl <days|off>|clear]` — manage radar proposals",
+            "- `/lookout quiet [HH:MM-HH:MM|off]` — view or change quiet hours live",
+            "- `/lookout scan` — run a read-only radar scan immediately",
+            "- `/lookout radar <on|off>` — toggle periodic idle radar scanner",
+            "- `/lookout notify <on|off|test|channel|limit|desktop|adaptive>` — configure proactive notifications",
+            "- `/lookout car <on|off>` — toggle read-only scanning of API/voice sessions",
+            "- `/lookout funnel [list|add <profile>|remove <profile>|clear]` — read-only multi-profile triage funnel",
+            "- `/lookout declines [list|forget <id>|clear]` — inspect or clear remembered declines",
+            "- `/lookout repeats [list|reset [job_id]]` — inspect or reset cron repeat streaks",
+            "- `/lookout budget [reset]` — view or reset daily delivery budget & held updates",
+            "- `/lookout audit [N]` — show recent shadow/audit log entries",
+            "- `/lookout doctor` — run diagnostics & inspect active seams",
         ])
 
-    # ── CLI subcommand (hermes proactive ...) ─────────────────────────────
+    # ── CLI subcommand (hermes lookout ...) ─────────────────────────────
 
     def setup_cli(self, parser: argparse.ArgumentParser) -> None:
         sub = parser.add_subparsers(dest="proactive_cmd")
-        sub.add_parser("status", help="Show current hermes-proactive status")
+        sub.add_parser("status", help="Show current hermes-lookout status")
         sub.add_parser("doctor", help="Check active seams, isolation, and configuration")
         p_inbox = sub.add_parser("inbox", help="Manage read-only background radar proposals (list | accept | snooze | dismiss | decline | ttl | clear)")
         p_inbox.add_argument("args", nargs="*")
@@ -706,7 +727,7 @@ class ProactiveController:
         p_td.add_argument(
             "--purge",
             action="store_true",
-            help="Delete <HERMES_HOME>/plugin-data/hermes-proactive/ completely",
+            help="Delete <HERMES_HOME>/plugin-data/hermes-lookout/ completely",
         )
 
     def handle_cli(self, args: argparse.Namespace) -> int:

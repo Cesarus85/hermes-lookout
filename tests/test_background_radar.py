@@ -15,10 +15,11 @@ import unittest
 from tests._loader import load_plugin_package
 
 pkg = load_plugin_package()
-from hermes_proactive_pkg.background_radar import BackgroundRadar
-from hermes_proactive_pkg.commands import ProactiveController
-from hermes_proactive_pkg.config import load_proactive_config
-from hermes_proactive_pkg.store import ProactiveStore
+from hermes_lookout_pkg.background_radar import BackgroundRadar
+from hermes_lookout_pkg.commands import ProactiveController
+from hermes_lookout_pkg.config import load_proactive_config
+from hermes_lookout_pkg.store import ProactiveStore
+from hermes_lookout_pkg.tools import build_lookout_inbox_handler
 
 
 def _seed_state_db(path: Path, now_ts: int) -> None:
@@ -104,7 +105,7 @@ class TestBackgroundRadar(unittest.TestCase):
         )
         _seed_state_db(self.home / "state.db", self.now_ts)
 
-        self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+        self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-lookout")
         self.cfg_dict = {
             "mode": "suggest",
             "background_radar": {
@@ -269,7 +270,7 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertIn("KFZ-Vertrag", items[0]["title"])
 
-        # /proact inbox clear empties open proposals cleanly
+        # /lookout inbox clear empties open proposals cleanly
         self.assertEqual(self.store.clear_open_proposals(), 1)
         self.assertEqual(len(self.store.list_proposals(state="open")), 0)
 
@@ -387,10 +388,10 @@ class TestBackgroundRadar(unittest.TestCase):
         )
         self.assertEqual(len(posted_cards), 0)
 
-        # 2. Must NOT fire while typing /proact commands
+        # 2. Must NOT fire while typing /lookout commands
         self.assertIsNone(
             radar.on_pre_llm_call_desktop_nudge(
-                session_id="local-1", user_message="/proact status", platform="desktop"
+                session_id="local-1", user_message="/lookout status", platform="desktop"
             )
         )
         self.assertEqual(len(posted_cards), 0)
@@ -520,18 +521,18 @@ class TestBackgroundRadar(unittest.TestCase):
 
             ctx = _FakeCtx()
             pkg.register(ctx)
-            self.assertIn("hermes-proactive-comms:finding", subs)
-            cb = subs["hermes-proactive-comms:finding"][0]
+            self.assertIn("hermes-lookout-comms:finding", subs)
+            cb = subs["hermes-lookout-comms:finding"][0]
             # Exact Hermes dispatch signature: callback(**payload)
             cb(
                 fingerprint="mail-zahnarzt-1",
                 source="mail",
                 title="Wichtige Mail: Termin Zahnarzt",
-                reason="Ungelesene Mail von Stefan Maier",
+                reason="Ungelesene Mail von Alice Example",
                 suggested_action="Im Chat prüfen.",
                 match_text="unread mail zahnarzt",
             )
-            store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+            store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-lookout")
             items = store.list_proposals(state="open")
             self.assertTrue(any("Termin Zahnarzt" in it["title"] for it in items))
             store.close()
@@ -543,7 +544,7 @@ class TestBackgroundRadar(unittest.TestCase):
                 os.environ["HERMES_HOME"] = orig_home
 
     def test_v043_both_channel_live_dual_push_and_calendar_first_guidance(self):
-        from hermes_proactive_pkg.conversation_guard import PROACTIVE_GUIDANCE_TEXT
+        from hermes_lookout_pkg.conversation_guard import PROACTIVE_GUIDANCE_TEXT
         self.assertIn("Calendar FIRST", PROACTIVE_GUIDANCE_TEXT)
         self.assertLessEqual(len(PROACTIVE_GUIDANCE_TEXT), 1200)
 
@@ -569,7 +570,7 @@ class TestBackgroundRadar(unittest.TestCase):
                 "fingerprint": "mail-zahnarzt-dual",
                 "source": "mail",
                 "title": "Wichtige Mail: Termin Zahnarzt",
-                "reason": "Ungelesene Mail von Stefan",
+                "reason": "Ungelesene Mail von Alice",
                 "suggested_action": "Zuerst im Kalender prüfen/eintragen.",
             },
             allow_push=True,
@@ -616,7 +617,7 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIsNone(p3_dup)
 
     def test_v046_phantom_guard_recognizes_terminal_google_calendar_skill(self):
-        from hermes_proactive_pkg.conversation_guard import _is_trusted_reminder_mutation
+        from hermes_lookout_pkg.conversation_guard import _is_trusted_reminder_mutation
         self.assertTrue(
             _is_trusted_reminder_mutation(
                 "terminal",
@@ -727,7 +728,7 @@ class TestBackgroundRadar(unittest.TestCase):
         import hashlib
 
         # Create a sibling peer profile 'jarvis' with its own isolated ledger.db
-        peer_dir = self.home / "profiles" / "jarvis" / "plugin-data" / "hermes-proactive"
+        peer_dir = self.home / "profiles" / "jarvis" / "plugin-data" / "hermes-lookout"
         peer_store = ProactiveStore(data_dir=peer_dir)
         peer_store.upsert_proposal(
             fingerprint="jarvis-fp-1",
@@ -897,7 +898,7 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertIsNone(w2)
 
     def test_v060_inbox_snooze_suppresses_until_deadline_then_flushes_and_nudges(self):
-        from hermes_proactive_pkg.commands import parse_snooze_until
+        from hermes_lookout_pkg.commands import parse_snooze_until
 
         base = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
         self.assertEqual(parse_snooze_until("30m", base), datetime(2026, 12, 5, 10, 30, tzinfo=timezone.utc))
@@ -1021,21 +1022,21 @@ class TestBackgroundRadar(unittest.TestCase):
 
             ctx = _FakeCtx()
             pkg.register(ctx)
-            self.assertIn("hermes-proactive-comms:finding", subs)
-            self.assertIn("hermes-proactive-comms:resolve", subs)
+            self.assertIn("hermes-lookout-comms:finding", subs)
+            self.assertIn("hermes-lookout-comms:resolve", subs)
 
-            subs["hermes-proactive-comms:finding"][0](
+            subs["hermes-lookout-comms:finding"][0](
                 fingerprint="mail-resolve-1",
                 source="mail",
                 title="Wichtige Mail: Termin Optiker",
                 reason="Ungelesene Mail von Optiker",
                 suggested_action="Im Kalender prüfen.",
             )
-            store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+            store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-lookout")
             self.assertEqual(len(store.list_proposals(state="open")), 1)
 
             # Companion emits resolve event (unpacked kwargs matching plugins_dispatch.py)
-            subs["hermes-proactive-comms:resolve"][0](
+            subs["hermes-lookout-comms:resolve"][0](
                 fingerprints=["mail-resolve-1"],
                 reason="read_or_past",
             )
@@ -1120,7 +1121,7 @@ class TestBackgroundRadar(unittest.TestCase):
             )
         )
 
-        # Slash command /proact inbox ttl 14 & off
+        # Slash command /lookout inbox ttl 14 & off
         self.assertIn("14 days", ctrl.handle_slash("inbox ttl 14"))
         self.assertEqual(saved_ttl[-1], 14)
         self.assertIn("disabled", ctrl.handle_slash("inbox ttl off"))
@@ -1190,6 +1191,160 @@ class TestBackgroundRadar(unittest.TestCase):
         self.assertEqual(r3.resolved_count, 2)
         self.assertEqual(len(self.store.list_proposals(state="open")), 0)
         self.assertEqual(len(self.store.list_proposals(state="resolved")), 2)
+
+    def test_v070_adaptive_silence_backoff_high_priority_bypass_and_reset_on_user_reply(self):
+        base = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        clock = [base]
+        self.cfg_dict["background_radar"].update({
+            "notify_via_gateway": True,
+            "notify_channel": "both",
+            "notify_platform": "telegram",
+            "notify_chat_id": "123456",
+            "max_pushes_per_day": 20,
+            "adaptive_silence": True,
+        })
+        pushes: list[str] = []
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            inject_origin_provider=lambda text, _origin: (pushes.append(text) or True),
+            now_provider=lambda: clock[0],
+        )
+
+        # 1. First normal mail -> pushes immediately (unanswered_pushes becomes 1)
+        p1 = radar.ingest_external_finding(
+            {
+                "fingerprint": "ad-norm-1",
+                "source": "mail",
+                "title": "Important Mail: Electricity Bill Due",
+                "reason": "Unread email from billing@utility.example",
+                "suggested_action": "Review bill.",
+            },
+            allow_push=True,
+        )
+        self.assertIsNotNone(p1)
+        self.assertEqual(len(pushes), 1)
+        unanswered, _last_ts = self.store.get_adaptive_push_state()
+        self.assertEqual(unanswered, 1)
+
+        # 2. 10 minutes later: 2nd normal mail -> DEFERRED by adaptive silence (30m cooldown)
+        clock[0] = base + timedelta(minutes=10)
+        p2 = radar.ingest_external_finding(
+            {
+                "fingerprint": "ad-norm-2",
+                "source": "mail",
+                "title": "Important Mail: Library Book Return",
+                "reason": "Unread email from library@city.example",
+                "suggested_action": "Return book.",
+            },
+            allow_push=True,
+        )
+        self.assertIsNotNone(p2)
+        self.assertEqual(len(pushes), 1)
+
+        # 3. 12 minutes later: HIGH-priority VIP mail -> BYPASSES adaptive silence immediately!
+        clock[0] = base + timedelta(minutes=12)
+        p_vip = radar.ingest_external_finding(
+            {
+                "fingerprint": "ad-vip-3",
+                "source": "mail",
+                "title": "VIP Mail: Urgent Board Call",
+                "reason": "Unread VIP email from director@company.example",
+                "suggested_action": "Check immediately.",
+                "priority": "high",
+            },
+            allow_push=True,
+        )
+        self.assertIsNotNone(p_vip)
+        self.assertEqual(len(pushes), 2)
+        self.assertIn("[HIGH]", pushes[1])
+        self.assertIn("Urgent Board Call", pushes[1])
+
+        # 4. User replies interactively -> resets unanswered_pushes to 0
+        radar.on_user_interaction(platform="telegram")
+        unanswered_after, _ = self.store.get_adaptive_push_state()
+        self.assertEqual(unanswered_after, 0)
+
+        # 5. Next flush immediately delivers the deferred normal item!
+        clock[0] = base + timedelta(minutes=13)
+        flushed, _note = radar.flush_pending_pushes()
+        self.assertEqual(flushed, 1)
+        self.assertEqual(len(pushes), 3)
+        self.assertIn("Library Book Return", pushes[2])
+
+        # 6. Slash command /lookout notify adaptive off|on toggles config cleanly
+        saved_adaptive: list[bool] = []
+        ctrl = ProactiveController(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            set_mode=lambda _m: None,
+            profile_name_provider=lambda: "personal",
+            on_clear_runtime=lambda: None,
+            radar=radar,
+            set_adaptive_silence=lambda v: (
+                saved_adaptive.append(v),
+                self.cfg_dict["background_radar"].__setitem__("adaptive_silence", v),
+            ),
+            now_provider=lambda: clock[0],
+        )
+        self.assertIn("`off`", ctrl.handle_slash("notify adaptive off"))
+        self.assertEqual(saved_adaptive[-1], False)
+        self.assertIn("`on`", ctrl.handle_slash("notify adaptive on"))
+        self.assertEqual(saved_adaptive[-1], True)
+
+    def test_v070_lookout_inbox_natural_language_tool(self):
+        base = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        saved_quiet: list[str] = []
+        saved_ttl: list[int] = []
+        ctrl = ProactiveController(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            set_mode=lambda _m: None,
+            profile_name_provider=lambda: "personal",
+            on_clear_runtime=lambda: None,
+            radar=self.radar,
+            set_quiet_hours=lambda v: (saved_quiet.append(v), self.cfg_dict.setdefault("delivery_gate", {}).__setitem__("quiet_hours", v)),
+            set_proposal_expire_days=lambda d: (saved_ttl.append(d), self.cfg_dict["background_radar"].__setitem__("proposal_expire_days", d)),
+            now_provider=lambda: base,
+        )
+        handler = build_lookout_inbox_handler(ctrl)
+
+        pid = self.store.upsert_proposal(
+            fingerprint="nl-tool-1",
+            source="mail",
+            title="VIP Mail: Contract Signature",
+            reason="Unread VIP email",
+            suggested_action="Review contract",
+            priority="high",
+            now_ts=int(base.timestamp()),
+        )
+        assert pid is not None
+
+        res_list = json.loads(handler({"action": "list"}))
+        self.assertTrue(res_list["ok"])
+        self.assertIn("[HIGH]", res_list["message"])
+        self.assertIn("Contract Signature", res_list["message"])
+
+        res_snooze = json.loads(handler({"action": "snooze", "proposal_id": pid, "duration": "2h"}))
+        self.assertTrue(res_snooze["ok"])
+        self.assertIn("Snoozed proposal", res_snooze["message"])
+
+        res_quiet = json.loads(handler({"action": "set_quiet", "value": "23:00-07:00"}))
+        self.assertTrue(res_quiet["ok"])
+        self.assertEqual(saved_quiet[-1], "23:00-07:00")
+
+        res_ttl = json.loads(handler({"action": "set_ttl", "value": "14"}))
+        self.assertTrue(res_ttl["ok"])
+        self.assertEqual(saved_ttl[-1], 14)
+
+        res_dec = json.loads(handler({"action": "decline", "proposal_id": pid}))
+        self.assertTrue(res_dec["ok"])
+        self.assertEqual(len(self.store.list_declines()), 1)
+
+        res_bad = json.loads(handler({"action": "snooze", "proposal_id": pid}))
+        self.assertFalse(res_bad["ok"])
+        self.assertIn("duration", res_bad["error"])
 
 
 if __name__ == "__main__":

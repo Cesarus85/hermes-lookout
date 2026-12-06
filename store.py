@@ -1,6 +1,6 @@
-"""Isolated SQLite storage for hermes-proactive.
+"""Isolated SQLite storage for hermes-lookout.
 
-All persistent data lives strictly under ``<HERMES_HOME>/plugin-data/hermes-proactive/``.
+All persistent data lives strictly under ``<HERMES_HOME>/plugin-data/hermes-lookout/``.
 No other profile files are ever created or modified.
 """
 
@@ -27,7 +27,7 @@ from .normalize import (
     token_overlap_score,
 )
 
-PLUGIN_STORAGE_NAME = "hermes-proactive"
+PLUGIN_STORAGE_NAME = "hermes-lookout"
 DB_FILENAME = "ledger.db"
 
 _SCHEMA_SQL = """
@@ -102,7 +102,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     updated_at INTEGER NOT NULL,
     notified_at INTEGER,
     desktop_shown_at INTEGER,
-    snooze_until INTEGER
+    snooze_until INTEGER,
+    priority TEXT NOT NULL DEFAULT 'normal'
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_state
     ON proposals (state, created_at);
@@ -115,6 +116,12 @@ CREATE TABLE IF NOT EXISTS radar_pushes (
 );
 CREATE INDEX IF NOT EXISTS idx_radar_pushes_time
     ON radar_pushes (sent_at);
+
+CREATE TABLE IF NOT EXISTS radar_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -158,7 +165,7 @@ def _chmod_safe(path: Path, mode: int) -> None:
 
 
 class ProactiveStore:
-    """Thread-safe, profile-isolated SQLite ledger for hermes-proactive."""
+    """Thread-safe, profile-isolated SQLite ledger for hermes-lookout."""
 
     def __init__(self, data_dir: Optional[Path] = None) -> None:
         self._explicit_dir = Path(data_dir) if data_dir is not None else None
@@ -217,6 +224,8 @@ class ProactiveStore:
                 conn.execute("ALTER TABLE proposals ADD COLUMN desktop_shown_at INTEGER")
             if "snooze_until" not in cols:
                 conn.execute("ALTER TABLE proposals ADD COLUMN snooze_until INTEGER")
+            if "priority" not in cols:
+                conn.execute("ALTER TABLE proposals ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
             _chmod_safe(db_file, 0o600)
             self._conn = conn
             self._active_dir = target_dir
@@ -712,14 +721,18 @@ class ProactiveStore:
         title: str,
         reason: str,
         suggested_action: str,
+        priority: str = "normal",
         now_ts: Optional[int] = None,
     ) -> Optional[int]:
         """Insert a new open proposal if *fingerprint* has not been seen before.
 
         Returns the new proposal id, or ``None`` if an identical proposal already exists
-        (whether open, accepted, dismissed, or declined).
+        (whether open, accepted, dismissed, declined, resolved, or expired).
         """
         now = int(time.time() if now_ts is None else now_ts)
+        prio = (priority or "normal").strip().lower()
+        if prio not in {"high", "normal", "low"}:
+            prio = "normal"
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
@@ -734,8 +747,8 @@ class ProactiveStore:
                 cur = conn.execute(
                     """
                     INSERT INTO proposals
-                        (fingerprint, source, title, reason, suggested_action, state, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'open', ?, ?)
+                        (fingerprint, source, title, reason, suggested_action, state, created_at, updated_at, priority)
+                    VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)
                     """,
                     (
                         fingerprint[:64],
@@ -745,6 +758,7 @@ class ProactiveStore:
                         suggested_action[:280],
                         now,
                         now,
+                        prio,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -908,7 +922,56 @@ class ProactiveStore:
                         f"UPDATE proposals SET notified_at = ? WHERE id IN ({placeholders})",
                         [now, *proposal_ids],
                     )
+                prev_row = conn.execute(
+                    "SELECT value FROM radar_state WHERE key = 'unanswered_pushes'"
+                ).fetchone()
+                prev_unanswered = int(prev_row["value"]) if (prev_row and str(prev_row["value"]).isdigit()) else 0
+                conn.execute(
+                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', ?, ?)",
+                    (str(prev_unanswered + 1), now),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('last_push_ts', ?, ?)",
+                    (str(now), now),
+                )
                 conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_adaptive_push_state(self) -> tuple[int, Optional[int]]:
+        """Return ``(unanswered_pushes, last_push_ts)`` for adaptive silence backoff."""
+        with self._lock:
+            conn = self._connect()
+            rows = {
+                str(r["key"]): str(r["value"])
+                for r in conn.execute(
+                    "SELECT key, value FROM radar_state WHERE key IN ('unanswered_pushes', 'last_push_ts')"
+                ).fetchall()
+            }
+            unanswered = int(rows["unanswered_pushes"]) if rows.get("unanswered_pushes", "").isdigit() else 0
+            last_ts = int(rows["last_push_ts"]) if rows.get("last_push_ts", "").isdigit() else None
+            return unanswered, last_ts
+
+    def reset_unanswered_pushes(self, *, now_ts: Optional[int] = None) -> int:
+        """Reset adaptive silence backoff when the user interacts in chat."""
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT value FROM radar_state WHERE key = 'unanswered_pushes'"
+            ).fetchone()
+            prev = int(row["value"]) if (row and str(row["value"]).isdigit()) else 0
+            if prev == 0:
+                return 0
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', '0', ?)",
+                    (now,),
+                )
+                conn.execute("COMMIT")
+                return prev
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

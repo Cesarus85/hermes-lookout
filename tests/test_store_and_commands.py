@@ -1,4 +1,4 @@
-"""Tests for SQLite ledger concurrency, max-hold expiration, and /proactive commands."""
+"""Tests for SQLite ledger concurrency, max-hold expiration, and /lookout commands."""
 
 from __future__ import annotations
 
@@ -10,15 +10,15 @@ import unittest
 from tests._loader import load_plugin_package
 
 pkg = load_plugin_package()
-from hermes_proactive_pkg.commands import ProactiveController
-from hermes_proactive_pkg.config import load_proactive_config
-from hermes_proactive_pkg.store import ProactiveStore
+from hermes_lookout_pkg.commands import ProactiveController
+from hermes_lookout_pkg.config import load_proactive_config
+from hermes_lookout_pkg.store import ProactiveStore
 
 
 class TestStoreAndCommands(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.data_dir = Path(self.tmp.name) / "plugin-data" / "hermes-proactive"
+        self.data_dir = Path(self.tmp.name) / "plugin-data" / "hermes-lookout"
         self.store = ProactiveStore(data_dir=self.data_dir)
 
     def tearDown(self):

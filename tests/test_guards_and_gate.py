@@ -12,10 +12,10 @@ import unittest
 from tests._loader import load_plugin_package
 
 pkg = load_plugin_package()
-from hermes_proactive_pkg.config import load_proactive_config
-from hermes_proactive_pkg.conversation_guard import ConversationGuard
-from hermes_proactive_pkg.delivery_gate import DeliveryGate
-from hermes_proactive_pkg.store import ProactiveStore
+from hermes_lookout_pkg.config import load_proactive_config
+from hermes_lookout_pkg.conversation_guard import ConversationGuard
+from hermes_lookout_pkg.delivery_gate import DeliveryGate
+from hermes_lookout_pkg.store import ProactiveStore
 
 
 @dataclass
@@ -49,7 +49,7 @@ class TestConversationGuard(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+        self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-lookout")
         self.cfg_dict = {"mode": "suggest"}
         self.surface = "telegram"
         self.native_cards = False
@@ -344,7 +344,7 @@ class TestDeliveryGate(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-proactive")
+        self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-lookout")
         self.cfg_dict = {
             "mode": "suggest",
             "delivery_gate": {

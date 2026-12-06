@@ -1,4 +1,4 @@
-"""Typed configuration parsing for hermes-proactive.
+"""Typed configuration parsing for hermes-lookout.
 
 All defaults are deliberately conservative: the plugin starts in ``shadow`` mode
 so installing or enabling it never alters chat replies, prompts, or cron
@@ -131,6 +131,7 @@ class BackgroundRadarConfig:
     notify_via_gateway: bool = False
     notify_channel: str = "auto"      # auto | telegram | desktop | both
     desktop_nudge_on_chat: bool = True
+    adaptive_silence: bool = True     # Back off non-high pushes when prior pushes go unanswered
     max_pushes_per_day: int = 5
     notify_platform: str = ""
     notify_chat_id: str = ""
@@ -266,6 +267,7 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         notify_via_gateway=_as_bool(br.get("notify_via_gateway"), False),
         notify_channel=notify_channel,
         desktop_nudge_on_chat=_as_bool(br.get("desktop_nudge_on_chat"), True),
+        adaptive_silence=_as_bool(br.get("adaptive_silence"), True),
         max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 5, minimum=0, maximum=100),
         notify_platform=str(br.get("notify_platform") or "").strip().lower(),
         notify_chat_id=str(br.get("notify_chat_id") or "").strip(),

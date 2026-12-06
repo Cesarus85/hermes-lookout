@@ -7,8 +7,8 @@ import unittest
 from tests._loader import load_plugin_package
 
 pkg = load_plugin_package()
-from hermes_proactive_pkg.config import load_proactive_config, parse_quiet_hours
-from hermes_proactive_pkg.normalize import (
+from hermes_lookout_pkg.config import load_proactive_config, parse_quiet_hours
+from hermes_lookout_pkg.normalize import (
     canonicalize_schedule,
     detect_dangling_schedule_announcement,
     detect_phantom_schedule_claim,
@@ -27,6 +27,7 @@ class TestConfigAndNormalize(unittest.TestCase):
         self.assertTrue(cfg.is_shadow)
         self.assertFalse(cfg.is_active)
         self.assertFalse(cfg.background_radar.enabled)
+        self.assertTrue(cfg.background_radar.adaptive_silence)
 
     def test_invalid_mode_falls_back_to_shadow(self):
         cfg = load_proactive_config({"mode": "yolo-destroy"})

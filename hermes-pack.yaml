@@ -1,11 +1,13 @@
-# Declarative Hermes Plugin Pack for hermes-proactive
+# Declarative Hermes Plugin Pack for hermes-lookout
 # Install on any profile or Hermes installation via:
-#   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive/main/hermes-pack.yaml
+#   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout/main/hermes-pack.yaml
 pack_version: 1
-name: hermes-proactivity-pack
+name: hermes-lookout-pack
+version: "0.7.0"
+author: "Stefan Maier (Cesarus85)"
 description: >-
-  All-in-one, cleanly toggleable zero-residue proactivity layer for Hermes Agent
-  (starts safely in shadow mode with clean teardown).
+  Cleanly toggleable zero-residue proactivity guard, anti-noise delivery gate,
+  and 0-token read-only radar for Hermes Agent (starts safely in shadow mode).
 plugins:
-  - repo: https://github.com/Cesarus85/hermes-proactive
-    ref: "bed8137f8b28835242ba9acc8824b92521f3a203"
+  - repo: https://github.com/Cesarus85/hermes-lookout
+    ref: "0000000000000000000000000000000000000000"

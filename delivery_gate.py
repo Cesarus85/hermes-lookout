@@ -123,7 +123,7 @@ class DeliveryGate:
                 if should_notify:
                     output = (
                         f"{output}\n\n"
-                        f"— *hermes-proactive:* `{job_name}` returned the same result {streak}× in a row. "
+                        f"— *hermes-lookout:* `{job_name}` returned the same result {streak}× in a row. "
                         f"Further identical updates will be muted (`hermes cron pause {job_id}`)."
                     )
                     modified = True

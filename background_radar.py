@@ -2,7 +2,7 @@
 controlled proactive gateway delivery.
 
 Runs on Hermes's built-in plugin idle-task scheduler (``ctx.register_idle_task``)
-and on demand via ``/proact scan`` / ``hermes proactive scan``.
+and on demand via ``/lookout scan`` / ``hermes lookout scan``.
 
 Hard safety boundaries:
 - Strictly read-only: opens ``state.db`` with SQLite ``?mode=ro``, reads
@@ -88,6 +88,35 @@ class CandidateProposal:
     reason: str
     suggested_action: str
     match_text: str
+    priority: str = "normal"   # high | normal | low
+
+
+def adaptive_cooldown_seconds(unanswered_pushes: int) -> int:
+    """Return adaptive backoff cooldown in seconds for non-high priority pushes."""
+    n = int(unanswered_pushes or 0)
+    if n <= 0:
+        return 0
+    if n == 1:
+        return 1800    # 30 min
+    if n == 2:
+        return 7200    # 2h
+    return 14400       # 4h cap
+
+
+def classify_external_priority(*, source: str, title: str, explicit_priority: Any = None) -> str:
+    """Infer deterministic 0-token priority tier (``high`` | ``normal`` | ``low``)."""
+    exp = str(explicit_priority or "").strip().lower()
+    if exp in {"high", "normal", "low"}:
+        return exp
+    src = (source or "").strip().lower()
+    low_title = (title or "").strip().lower()
+    if src == "mail_calendar":
+        return "high"
+    if "vip mail:" in low_title or "vip-mail:" in low_title:
+        return "high"
+    if src == "calendar" and ("overlap" in low_title or "überschneidung" in low_title):
+        return "high"
+    return "normal"
 
 
 @dataclass(frozen=True)
@@ -166,6 +195,16 @@ class BackgroundRadar:
                 return None
             return self._last_desktop_session_id
 
+    def on_user_interaction(self, *, platform: str = "") -> None:
+        """Reset adaptive silence backoff whenever the user actively messages on a live surface."""
+        plat = (platform or "").strip().lower()
+        if plat in PASSIVE_SURFACES:
+            return
+        try:
+            self._store.reset_unanswered_pushes(now_ts=int(self._now_provider().timestamp()))
+        except Exception:
+            pass
+
     def on_pre_llm_call_desktop_nudge(
         self,
         *,
@@ -191,7 +230,7 @@ class BackgroundRadar:
             return None
         if rcfg.notify_channel == "telegram":
             return None
-        if (user_message or "").strip().lower().startswith("/proact"):
+        if (user_message or "").strip().lower().startswith(("/lookout", "/proact")):
             return None
 
         now_ts = int(self._now_provider().timestamp())
@@ -283,7 +322,7 @@ class BackgroundRadar:
         *,
         allow_push: bool = True,
     ) -> Optional[int]:
-        """Ingest a read-only finding emitted by a companion plugin (e.g. ``hermes-proactive-comms``).
+        """Ingest a read-only finding emitted by a companion plugin (e.g. ``hermes-lookout-comms``).
 
         Runs through the exact same decline filter, semantic dedup, inbox storage,
         and quiet-hours/cap-bounded delivery path as built-in radar sources.
@@ -325,12 +364,18 @@ class BackgroundRadar:
         ):
             return None
 
+        prio = classify_external_priority(
+            source=source,
+            title=title,
+            explicit_priority=payload.get("priority"),
+        )
         prop_id = self._store.upsert_proposal(
             fingerprint=fp,
             source=source,
             title=title,
             reason=reason,
             suggested_action=suggested_action,
+            priority=prio,
             now_ts=now_ts,
         )
         if prop_id is None:
@@ -389,8 +434,8 @@ class BackgroundRadar:
         if self._inject_origin_provider is None:
             return False, "No active gateway injector available (only works inside the running gateway)."
         brief = (
-            "[hermes-proactive test] Reply to the user in their preferred language with one brief sentence: "
-            "\"Proactive radar notifications for this profile are working — I will only reach out when something "
+            "[hermes-lookout test] Reply to the user in their preferred language with one brief sentence: "
+            "\"Lookout radar notifications for this profile are working — I will only reach out when something "
             "genuinely new comes up.\" Do NOT run any tools."
         )
         ok = bool(self._inject_origin_provider(brief, origin))
@@ -399,13 +444,13 @@ class BackgroundRadar:
             return True, f"Test notification handed off to `{target_label}`."
         return False, (
             f"Gateway rejected delivery to `{target_label}`. "
-            "Verify that `plugins.entries.hermes-proactive.allow_gateway_injection: true` is set in `config.yaml`."
+            "Verify that `plugins.entries.hermes-lookout.allow_gateway_injection: true` is set in `config.yaml`."
         )
 
     def run_scan(self, *, force: bool = False, allow_push: bool = False) -> ScanReport:
         """Run a read-only scan across configured sources.
 
-        With ``force=True`` (used by ``/proact scan``), scans even if
+        With ``force=True`` (used by ``/lookout scan``), scans even if
         ``background_radar.enabled`` is still ``False`` so users can preview findings safely.
         """
         cfg = self._get_config()
@@ -517,6 +562,7 @@ class BackgroundRadar:
                 title=cand.title,
                 reason=cand.reason,
                 suggested_action=cand.suggested_action,
+                priority=cand.priority,
                 now_ts=now_ts,
             )
             if prop_id is None:
@@ -583,6 +629,18 @@ class BackgroundRadar:
         pushes_today = self._store.count_radar_pushes_since(day_start)
         if radar_cfg.max_pushes_per_day > 0 and pushes_today >= radar_cfg.max_pushes_per_day:
             return 0, f"deferred (daily push cap {pushes_today}/{radar_cfg.max_pushes_per_day})"
+
+        # Adaptive silence: back off non-high pushes when earlier pushes went unanswered.
+        # During the cooldown window, ONLY high-priority items bypass and push immediately;
+        # normal/low items remain queued until cooldown expires or the user replies.
+        if radar_cfg.adaptive_silence:
+            unanswered, last_push_ts = self._store.get_adaptive_push_state()
+            cooldown_s = adaptive_cooldown_seconds(unanswered)
+            if cooldown_s > 0 and last_push_ts is not None and (now_ts - last_push_ts) < cooldown_s:
+                high_only = [p for p in pending if str(p.get("priority") or "normal").lower() == "high"]
+                if not high_only:
+                    return 0, f"deferred (adaptive silence: {unanswered} unanswered, cooldown {cooldown_s // 60}m)"
+                pending = high_only
 
         brief = _format_proactive_brief(pending)
         ids = [int(p["id"]) for p in pending]
@@ -661,6 +719,7 @@ class BackgroundRadar:
                         ),
                         suggested_action="Check `hermes gateway status` or the cron logs for a stalled scheduler.",
                         match_text="cron scheduler ticker heartbeat stale deadman",
+                        priority="high",
                     ))
 
         for job in enabled_jobs:
@@ -682,6 +741,7 @@ class BackgroundRadar:
                     reason=f"Job `{job_id}` has failure_streak={streak} (error: {err_snippet}).",
                     suggested_action=f"Inspect with `hermes cron runs {job_id}` or pause with `hermes cron pause {job_id}`.",
                     match_text=f"cron health failure {name} {job_id}",
+                    priority="high",
                 ))
 
             # Stale scheduled job check (silent exit-0 / stuck fire-claim / missed next_run_at)
@@ -714,6 +774,7 @@ class BackgroundRadar:
                             ),
                             suggested_action=f"Check `hermes cron runs {job_id}` or trigger/restart the job.",
                             match_text=f"stale overdue cronjob {name} {job_id}",
+                            priority="high",
                         ))
 
             no_agent = bool(job.get("no_agent"))
@@ -729,6 +790,7 @@ class BackgroundRadar:
                         reason=f"Job `{job_id}` wakes the LLM every {int(minutes)}m without a `monitor_script`/`monitor_url`.",
                         suggested_action=f"Add a change gate (`monitor_script`) to `{job_id}` so quiet ticks cost 0 tokens.",
                         match_text=f"ungated monitor script watcher {name} {job_id}",
+                        priority="low",
                     ))
 
             deliver = str(job.get("deliver") or "").strip().lower()
@@ -741,6 +803,7 @@ class BackgroundRadar:
                     reason=f"Job `{job_id}` delivers to every connected channel simultaneously (`deliver: all`).",
                     suggested_action=f"Scope `{job_id}` to a single target channel (e.g. `telegram`) if broadcasts are noisy.",
                     match_text=f"deliver all channels {name} {job_id}",
+                    priority="low",
                 ))
         return results
 
@@ -755,21 +818,25 @@ class BackgroundRadar:
 
         candidates: list[Path] = []
         raw_path = Path(name).expanduser()
+        storage_names = ("hermes-lookout", "hermes-proactive")
         if raw_path.is_absolute():
-            candidates.append(raw_path / "plugin-data" / "hermes-proactive" / "ledger.db")
+            for sname in storage_names:
+                candidates.append(raw_path / "plugin-data" / sname / "ledger.db")
             if raw_path.name == "ledger.db":
                 candidates.append(raw_path)
         else:
             # 1. Default profile -> <home>/profiles/<peer>/...
-            candidates.append(base_home / "profiles" / name / "plugin-data" / "hermes-proactive" / "ledger.db")
+            for sname in storage_names:
+                candidates.append(base_home / "profiles" / name / "plugin-data" / sname / "ledger.db")
             # 2. Named profile (<root>/profiles/<me>) -> sibling <root>/profiles/<peer>/...
             if base_home.parent.name == "profiles":
-                if name == "default":
-                    candidates.append(base_home.parent.parent / "plugin-data" / "hermes-proactive" / "ledger.db")
-                else:
-                    candidates.append(base_home.parent / name / "plugin-data" / "hermes-proactive" / "ledger.db")
+                for sname in storage_names:
+                    if name == "default":
+                        candidates.append(base_home.parent.parent / "plugin-data" / sname / "ledger.db")
+                    else:
+                        candidates.append(base_home.parent / name / "plugin-data" / sname / "ledger.db")
 
-        own_ledger = (base_home / "plugin-data" / "hermes-proactive" / "ledger.db").resolve()
+        own_ledger = (base_home / "plugin-data" / "hermes-lookout" / "ledger.db").resolve()
         for cand in candidates:
             if cand.is_file():
                 try:
@@ -919,6 +986,7 @@ class BackgroundRadar:
                 reason=f"{reason_prefix}: \"{snippet}\" — no matching scheduled job found.",
                 suggested_action="If helpful, ask your assistant in chat to create a reminder or watcher.",
                 match_text=text,
+                priority="low",
             ))
         return results, None
 
@@ -1127,20 +1195,20 @@ def resolve_home_channel_origin(cfg: ProactiveConfig) -> Optional[dict[str, Any]
 
 
 def _format_desktop_card(proposals: list[dict[str, Any]]) -> str:
-    lines = [f"**hermes-proactive Radar ({len(proposals)} open items):**"]
+    lines = [f"**hermes-lookout Radar ({len(proposals)} open items):**"]
     for it in proposals:
         lines.append(
             f"- `#{it['id']}` [{it['source']}] **{it['title']}**\n"
             f"  *Why:* {it['reason']}\n"
             f"  *Suggested:* {it['suggested_action']}"
         )
-    lines.append("*(Reply normally in chat, snooze with `/proact inbox snooze <id> 2h`, or hide permanently with `/proact inbox decline <id>`.)*")
+    lines.append("*(Reply normally in chat, snooze with `/lookout inbox snooze <id> 2h`, or hide permanently with `/lookout inbox decline <id>`.)*")
     return "\n".join(lines)
 
 
 def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
     lines = [
-        "[hermes-proactive radar — one-time interactive app note]",
+        "[hermes-lookout radar — one-time interactive app note]",
         "Answer the user's message first in their preferred language. Then append a brief 2–4 line "
         "summary at the very end listing these new read-only radar findings and ask briefly if they "
         "want you to act on any of them (so they can reply naturally in the next turn). Do NOT run "
@@ -1149,28 +1217,30 @@ def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
     for it in proposals:
         action = str(it.get("suggested_action") or "").strip()
         suffix = f" | Suggested: {action}" if action else ""
-        lines.append(f"- #{it['id']} ({it['source']}): {it['title']} — Why: {it['reason']}{suffix}")
+        prio_tag = "[HIGH] " if str(it.get("priority") or "normal").lower() == "high" else ""
+        lines.append(f"- #{it['id']} {prio_tag}({it['source']}): {it['title']} — Why: {it['reason']}{suffix}")
     return "\n".join(lines)
 
 
 def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:
     lines = [
-        "[hermes-proactive radar — read-only brief]",
+        "[hermes-lookout radar — read-only brief]",
         "Send a short, friendly, concise message to the user in their preferred language covering only these new radar findings.",
         "For each item, briefly state the 'Why?' and offer to create a reminder or follow-up if wanted.",
         "IMPORTANT: Do NOT execute any write, send, or cronjob tools now — wait for the user's reply.",
         "",
     ]
     for it in proposals:
+        prio_tag = "[HIGH] " if str(it.get("priority") or "normal").lower() == "high" else ""
         lines.append(
-            f"- #{it['id']} [{it['source']}] {it['title']}\n"
+            f"- #{it['id']} {prio_tag}[{it['source']}] {it['title']}\n"
             f"  Why: {it['reason']}\n"
             f"  Suggested: {it['suggested_action']}"
         )
     lines.append("")
     lines.append(
-        "Append a single footer line: reply \"yes/go ahead\", snooze with "
-        "`/proact inbox snooze <id> 2h`, or permanently decline with `/proact inbox decline <id>`."
+        "Append a single footer line: reply naturally (e.g. \"yes\", \"snooze #id until tomorrow\"), "
+        "or use `/lookout inbox snooze <id> 2h` / `/lookout inbox decline <id>`."
     )
     return "\n".join(lines)
 
