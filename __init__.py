@@ -19,7 +19,7 @@ from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 
 def _start_deferred_push_flusher(
@@ -71,6 +71,9 @@ def register(ctx: Any) -> None:
 
     def _set_quiet_hours(raw: str) -> None:
         ctx.set_config("delivery_gate.quiet_hours", str(raw))
+
+    def _set_proposal_expire_days(days: int) -> None:
+        ctx.set_config("background_radar.proposal_expire_days", int(days))
 
     def _set_desktop_nudge(enabled: bool) -> None:
         ctx.set_config("background_radar.desktop_nudge_on_chat", bool(enabled))
@@ -169,6 +172,7 @@ def register(ctx: Any) -> None:
         set_notify_channel=_set_notify_channel,
         set_notify_limit=_set_notify_limit,
         set_quiet_hours=_set_quiet_hours,
+        set_proposal_expire_days=_set_proposal_expire_days,
         set_desktop_nudge=_set_desktop_nudge,
         set_car_scan=_set_car_scan,
         set_aggregate_profiles=_set_aggregate_profiles,

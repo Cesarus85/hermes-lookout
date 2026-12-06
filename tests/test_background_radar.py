@@ -1051,6 +1051,146 @@ class TestBackgroundRadar(unittest.TestCase):
             else:
                 os.environ["HERMES_HOME"] = orig_home
 
+    def test_v061_inbox_auto_ttl_expires_stale_preserves_active_snooze_and_never_retriggers(self):
+        base = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        clock = [base]
+        saved_ttl: list[int] = []
+
+        radar = BackgroundRadar(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            hermes_home_provider=lambda: self.home,
+            now_provider=lambda: clock[0],
+        )
+        ctrl = ProactiveController(
+            store=self.store,
+            get_config=lambda: load_proactive_config(self.cfg_dict),
+            set_mode=lambda _m: None,
+            profile_name_provider=lambda: "ares",
+            on_clear_runtime=lambda: None,
+            radar=radar,
+            set_proposal_expire_days=lambda d: (saved_ttl.append(d), self.cfg_dict["background_radar"].__setitem__("proposal_expire_days", d)),
+            now_provider=lambda: clock[0],
+        )
+
+        p_old = radar.ingest_external_finding(
+            {
+                "fingerprint": "ttl-old-1",
+                "source": "mail",
+                "title": "Wichtige Mail: Alter Vorgang",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Prüfen.",
+            },
+            allow_push=False,
+        )
+        p_snoozed = radar.ingest_external_finding(
+            {
+                "fingerprint": "ttl-snoozed-2",
+                "source": "mail",
+                "title": "Wichtige Mail: Später erinnern",
+                "reason": "Ungelesene Mail",
+                "suggested_action": "Prüfen.",
+            },
+            allow_push=False,
+        )
+        assert p_old is not None and p_snoozed is not None
+
+        # Snooze second item for 10 days (past the 7-day default TTL)
+        self.assertIn("verschoben", ctrl.handle_slash(f"inbox snooze {p_snoozed} 10d"))
+
+        # Jump 8 days ahead -> p_old MUST expire, p_snoozed MUST stay open!
+        clock[0] = base + timedelta(days=8)
+        radar.flush_pending_pushes()
+        open_items = self.store.list_proposals(state="open")
+        expired_items = self.store.list_proposals(state="expired")
+        self.assertEqual([it["id"] for it in open_items], [p_snoozed])
+        self.assertEqual([it["id"] for it in expired_items], [p_old])
+
+        # Exact same expired fingerprint MUST NEVER re-open!
+        self.assertIsNone(
+            radar.ingest_external_finding(
+                {
+                    "fingerprint": "ttl-old-1",
+                    "source": "mail",
+                    "title": "Wichtige Mail: Alter Vorgang",
+                    "reason": "Ungelesene Mail",
+                    "suggested_action": "Prüfen.",
+                },
+                allow_push=False,
+            )
+        )
+
+        # Slash command /proact inbox ttl 14 & off
+        self.assertIn("14 Tage", ctrl.handle_slash("inbox ttl 14"))
+        self.assertEqual(saved_ttl[-1], 14)
+        self.assertIn("ausgeschaltet", ctrl.handle_slash("inbox ttl off"))
+        self.assertEqual(saved_ttl[-1], 0)
+
+    def test_v061_builtin_auto_resolve_cron_health_and_markdown_tasks_failsafe(self):
+        cron_dir = self.home / "cron"
+        cron_dir.mkdir(exist_ok=True)
+        jobs_file = cron_dir / "jobs.json"
+        jobs_file.write_text(
+            json.dumps({
+                "jobs": [
+                    {
+                        "id": "job-scout",
+                        "name": "Skill Scout",
+                        "enabled": True,
+                        "failure_streak": 3,
+                        "last_error": "HTTP 502",
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        vault = self.home / "vault"
+        vault.mkdir(exist_ok=True)
+        task_file = vault / "steuer.md"
+        yesterday = (self.now - timedelta(days=1)).isoformat()
+        task_file.write_text(
+            f"---\ntitle: Steuer abgeben\nstatus: active\ndue: {yesterday}\n---\nBelege einreichen\n",
+            encoding="utf-8",
+        )
+
+        self.cfg_dict["background_radar"]["sources"] = ["cron_health", "markdown_tasks"]
+        self.cfg_dict["background_radar"]["markdown_vault_paths"] = [str(vault)]
+
+        # Scan 1: creates 2 open proposals (cron_health + markdown_tasks)
+        r1 = self.radar.run_scan(force=True)
+        self.assertEqual(len(r1.created_ids), 2)
+        self.assertEqual(r1.resolved_count, 0)
+
+        # Scan 2: corrupt jobs.json -> MUST NOT falsely auto-resolve cron_health!
+        jobs_file.write_text("{corrupt json", encoding="utf-8")
+        r2 = self.radar.run_scan(force=True)
+        self.assertEqual(r2.resolved_count, 0)
+        self.assertEqual(len(self.store.list_proposals(state="open")), 2)
+
+        # Scan 3: job recovered (failure_streak=0) + task completed (status: done) -> BOTH auto-resolve!
+        jobs_file.write_text(
+            json.dumps({
+                "jobs": [
+                    {
+                        "id": "job-scout",
+                        "name": "Skill Scout",
+                        "enabled": True,
+                        "failure_streak": 0,
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+        task_file.write_text(
+            f"---\ntitle: Steuer abgeben\nstatus: done\ndue: {yesterday}\n---\nErledigt\n",
+            encoding="utf-8",
+        )
+        r3 = self.radar.run_scan(force=True)
+        self.assertEqual(r3.resolved_count, 2)
+        self.assertEqual(len(self.store.list_proposals(state="open")), 0)
+        self.assertEqual(len(self.store.list_proposals(state="resolved")), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

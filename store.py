@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from .normalize import (
     extract_entity_anchors,
@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     title TEXT NOT NULL,
     reason TEXT NOT NULL,             -- explicit "Warum?" explanation
     suggested_action TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined | resolved
+    state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined | resolved | expired
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     notified_at INTEGER,
@@ -775,7 +775,11 @@ class ProactiveStore:
         with self._lock:
             conn = self._connect()
             rows = conn.execute(
-                "SELECT source, title, reason FROM proposals ORDER BY created_at DESC LIMIT 200"
+                """
+                SELECT source, title, reason FROM proposals
+                WHERE state NOT IN ('resolved', 'expired')
+                ORDER BY created_at DESC LIMIT 200
+                """
             ).fetchall()
         for row in rows:
             ex_core = _strip_proposal_prefix(str(row["title"] or ""))
@@ -931,7 +935,7 @@ class ProactiveStore:
             return dict(row) if row is not None else None
 
     def set_proposal_state(self, proposal_id: int, new_state: str, *, now_ts: Optional[int] = None) -> Optional[dict[str, Any]]:
-        if new_state not in {"open", "accepted", "dismissed", "declined", "resolved"}:
+        if new_state not in {"open", "accepted", "dismissed", "declined", "resolved", "expired"}:
             raise ValueError(f"invalid proposal state: {new_state!r}")
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
@@ -1015,6 +1019,81 @@ class ProactiveStore:
                     WHERE state = 'open' AND fingerprint IN ({placeholders})
                     """,
                     [now, *unique],
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def resolve_stale_source_proposals(
+        self,
+        *,
+        source: str,
+        active_fingerprints: Iterable[str],
+        now_ts: Optional[int] = None,
+    ) -> int:
+        """Auto-resolve open proposals for a cleanly scanned source that are no longer active."""
+        src = (source or "").strip()
+        if not src:
+            return 0
+        active_set = {str(fp).strip() for fp in active_fingerprints if str(fp or "").strip()}
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute(
+                    "SELECT id, fingerprint FROM proposals WHERE state = 'open' AND source = ?",
+                    (src,),
+                ).fetchall()
+                stale_ids = [
+                    int(r["id"])
+                    for r in rows
+                    if str(r["fingerprint"] or "").strip() not in active_set
+                ]
+                if not stale_ids:
+                    conn.execute("ROLLBACK")
+                    return 0
+                placeholders = ",".join("?" for _ in stale_ids)
+                cur = conn.execute(
+                    f"""
+                    UPDATE proposals
+                    SET state = 'resolved', snooze_until = NULL, updated_at = ?
+                    WHERE state = 'open' AND id IN ({placeholders})
+                    """,
+                    [now, *stale_ids],
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def expire_stale_proposals(
+        self,
+        *,
+        max_age_days: int,
+        now_ts: Optional[int] = None,
+    ) -> int:
+        """Auto-expire open proposals older than ``max_age_days`` (preserving active future snoozes)."""
+        if int(max_age_days) <= 0:
+            return 0
+        now = int(time.time() if now_ts is None else now_ts)
+        cutoff = now - int(max_age_days) * 86400
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE proposals
+                    SET state = 'expired', snooze_until = NULL, updated_at = ?
+                    WHERE state = 'open'
+                      AND created_at < ?
+                      AND (snooze_until IS NULL OR snooze_until <= ?)
+                    """,
+                    (now, cutoff, now),
                 )
                 conn.execute("COMMIT")
                 return int(cur.rowcount)

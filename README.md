@@ -10,7 +10,7 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
 * Keine externen Python-Abhängigkeiten (reine Python-Standardbibliothek), besteht `hermes plugins validate` mit `security scan — safe` und `no core override`.
 * Startet nach Installation standardmäßig im **`shadow`-Modus** (rein beobachtend, null Eingriffe).
 
-## Module (`v0.6.0`)
+## Module (`v0.6.1`)
 
 1. **Gesprächs-Proaktivität (`conversation_guard`)**
    * Injiziert im aktiven Modus (`suggest`/`full`) auf interaktiven Surfaces (nie auf `api_server` oder Cron) eine kompakte Proaktivitäts- & **Kalender-zuerst-Regel**: feste Termine zuerst in den Kalender, Aufgaben/Notizen in Vault/Family Brain, zeitversetzte Erinnerungen/Watcher als Cronjob.
@@ -26,7 +26,7 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
      * `markdown_tasks`: liest Markdown-/Obsidian-/Family-Brain-Vaults (*read-only*, Auto-Discovery für `family-brain/config.json`) und erkennt überfällige Aufgaben, anstehende Termine ohne Erinnerung sowie Konflikte.
      * `mcp_sources` *(optional)*: nur explizit freigegebene Read-Only-MCP-Tools.
      * **Multi-Profil-Eskalations-Trichter (`/proact funnel add <profil>`):** Liest optional offene Funde aus anderen Hermes-Profilen (z. B. `jarvis`, `vision`) streng **read-only** (`?mode=ro`) in eine zentrale Triage-Inbox zusammen — ohne jemals in fremde Profile zu schreiben.
-     * **Companion Event-Bus (`hermes-proactive-comms:finding` & `:resolve`):** Nimmt Funde von [`hermes-proactive-comms`](https://github.com/Cesarus85/hermes-proactive-comms) (E-Mail & Kalender, inkl. Echtzeit-`IMAP IDLE`) entgegen und schließt offene Vorschläge über `hermes-proactive-comms:resolve` automatisch ab (`resolved`), sobald Mails gelesen wurden oder Kalendereinträge vorbei sind.
+     * **Automatische Inbox-Bereinigung (Auto-Resolve & Auto-TTL):** Erledigte Aufgaben (`markdown_tasks`), wieder grüne Cronjobs (`cron_health`) sowie gelesene Mails / vergangene Termine (`hermes-proactive-comms:resolve`) schließen sich automatisch (`resolved`). Ältere offene Einträge ohne aktiven Snooze laufen nach `proposal_expire_days` (Default **7 Tage**, steuerbar per `/proact inbox ttl <tage|off>`) automatisch ab (`expired`), ohne später erneut gemeldet zu werden.
    * **Zustellung & Snooze (`/proact notify`, `/proact inbox snooze`, `/proact quiet`):**
      * **Messaging / Telegram (`auto` / `telegram` / `both`):** Proaktiver Push außerhalb der Ruhezeiten (konfigurierbar über `/proact notify limit <0..100>` und `/proact quiet <HH:MM-HH:MM|off>`, Default `5/Tag`, erfordert `plugins.entries.hermes-proactive.allow_gateway_injection: true` + konfigurierten Home-Channel wie `TELEGRAM_HOME_CHANNEL`). Nachts während Quiet Hours geparkte sowie per `/proact inbox snooze <id> <30m|2h|1d|abend|morgen>` verschobene Funde werden alle 5 Min. geprüft und pünktlich nach Ablauf zugestellt.
      * **Hermes Desktop- / iOS-App (`desktop` / `both`):** Einmaliger **interaktiver** In-Chat-Hinweis über `pre_llm_call`-Kontext beim nächsten Chat-Turn, sodass der Hinweis im echten Verlauf steht und du direkt darauf antworten kannst.
@@ -35,7 +35,7 @@ Ein modulares, stdlib-basiertes All-in-One-Plugin für **Hermes Agent**, das die
    * **Per-Target Tagesbudget + Quiet Hours + Held-Digest:** Atomares SQLite-Ledger (`BEGIN IMMEDIATE`) pro Ziel; Überlauf und Nacht-Meldungen (`22:00-07:30`) werden geparkt und an die nächste reguläre Nachricht angehängt.
    * **Fail-Open-Bypass:** `[CRON_FAILURE]`, beobachtete Tool-Fehler und explizite One-Shot-Jobs werden niemals unterdrückt.
 4. **Steuerung & Rollback (`commands`)**
-   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|snooze <id> <2h|morgen>|dismiss|decline <id>] | quiet [HH:MM-HH:MM|off] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|limit <0..100>|desktop <on|off>> | car <on|off> | funnel <list|add|remove|clear> | declines | repeats | budget | audit | doctor`
+   * Im Chat: `/proact status | mode <off|shadow|suggest|full> | inbox [accept|snooze <id> <2h|morgen>|dismiss|decline <id>|ttl <tage|off>] | quiet [HH:MM-HH:MM|off] | scan | radar <on|off> | notify <on|off|test|channel <auto|telegram|desktop|both>|limit <0..100>|desktop <on|off>> | car <on|off> | funnel <list|add|remove|clear> | declines | repeats | budget | audit | doctor`
    * Im Terminal: `hermes proactive status | mode | inbox | quiet | scan | radar | notify | car | funnel | doctor | audit | teardown --purge`
 
 ## Ein-Befehl-Installation (auf jeder Hermes-Installation)

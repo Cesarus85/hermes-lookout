@@ -85,6 +85,7 @@ class ProactiveController:
         set_notify_channel: Optional[Callable[[str], None]] = None,
         set_notify_limit: Optional[Callable[[int], None]] = None,
         set_quiet_hours: Optional[Callable[[str], None]] = None,
+        set_proposal_expire_days: Optional[Callable[[int], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
         set_car_scan: Optional[Callable[[bool], None]] = None,
         set_aggregate_profiles: Optional[Callable[[list[str]], None]] = None,
@@ -103,6 +104,7 @@ class ProactiveController:
         self._set_notify_channel = set_notify_channel
         self._set_notify_limit = set_notify_limit
         self._set_quiet_hours = set_quiet_hours
+        self._set_proposal_expire_days = set_proposal_expire_days
         self._set_desktop_nudge = set_desktop_nudge
         self._set_car_scan = set_car_scan
         self._set_aggregate_profiles = set_aggregate_profiles
@@ -426,6 +428,30 @@ class ProactiveController:
         if action == "clear":
             count = self._store.clear_open_proposals()
             return f"{count} offene(r) Inbox-Vorschlag/Vorschläge geleert (gemerkte Ablehnungen bleiben erhalten)."
+        if action == "ttl":
+            cfg_days = int(self._get_config().background_radar.proposal_expire_days)
+            if len(args) < 2:
+                cur = "aus" if cfg_days <= 0 else f"{cfg_days} Tage"
+                return (
+                    f"Automatischer Inbox-Ablauf (TTL): **`{cur}`** "
+                    "(Nutzung: `/proact inbox ttl <1..365>` oder `/proact inbox ttl off`)."
+                )
+            if self._set_proposal_expire_days is None:
+                return "Inbox-TTL-Konfiguration ist in dieser Laufzeitumgebung nicht verfügbar."
+            raw = args[1].strip().lower()
+            if raw in {"off", "aus", "0", "none"}:
+                self._set_proposal_expire_days(0)
+                return "Automatischer Inbox-Ablauf (TTL) wurde **ausgeschaltet**."
+            if not raw.isdigit() or not (1 <= int(raw) <= 365):
+                return "Bitte gib eine Zahl zwischen `1` und `365` Tagen an (oder `off`)."
+            days = int(raw)
+            self._set_proposal_expire_days(days)
+            expired_now = self._store.expire_stale_proposals(
+                max_age_days=days,
+                now_ts=int(self._now_provider().timestamp()),
+            )
+            extra = f" ({expired_now} abgelaufene(r) Eintrag/Einträge direkt bereinigt)" if expired_now else ""
+            return f"Automatischer Inbox-Ablauf (TTL) gesetzt auf **`{days} Tage`**{extra}."
         if action == "snooze":
             if len(args) < 3 or not args[1].isdigit():
                 return (
@@ -472,13 +498,16 @@ class ProactiveController:
                 f"Vorschlag `#{pid}` als angenommen markiert: **{updated['title']}**\n"
                 f"Empfohlener nächster Schritt: {updated['suggested_action']}"
             )
-        return "Nutzung: `/proact inbox [list | accept <id> | snooze <id> <2h|morgen> | dismiss <id> | decline <id> | clear]`"
+        return "Nutzung: `/proact inbox [list | accept <id> | snooze <id> <2h|morgen> | dismiss <id> | decline <id> | ttl <tage|off> | clear]`"
 
     def format_inbox(self) -> str:
+        now_ts = int(self._now_provider().timestamp())
+        ttl_days = int(self._get_config().background_radar.proposal_expire_days)
+        if ttl_days > 0:
+            self._store.expire_stale_proposals(max_age_days=ttl_days, now_ts=now_ts)
         items = self._store.list_proposals(state="open", limit=20)
         if not items:
             return "Keine offenen Vorschläge in der Inbox. Starte bei Bedarf einen Read-Only-Scan mit `/proact scan`."
-        now_ts = int(self._now_provider().timestamp())
         lines = [f"**Proactive Inbox ({len(items)} offen):**"]
         for it in items:
             ts = format_timestamp(int(it["created_at"]))
@@ -502,10 +531,16 @@ class ProactiveController:
         if self._radar is None:
             return "Background-Radar ist nicht initialisiert."
         report = self._radar.run_scan(force=True)
+        cleanup_parts: list[str] = []
+        if report.resolved_count:
+            cleanup_parts.append(f"Auto-erledigt: `{report.resolved_count}`")
+        if report.expired_count:
+            cleanup_parts.append(f"Abgelaufen (TTL): `{report.expired_count}`")
+        cleanup_suffix = (" | " + " | ".join(cleanup_parts)) if cleanup_parts else ""
         lines = [
             f"**Read-Only Radar-Scan abgeschlossen** (Quellen: `{', '.join(report.scanned_sources) or 'keine'}`)",
             f"- Neue Vorschläge: `{len(report.created_ids)}` | Übersprungen (Duplikat): `{report.skipped_duplicates}` "
-            f"| Übersprungen (Declined): `{report.skipped_declined}`",
+            f"| Übersprungen (Declined): `{report.skipped_declined}`{cleanup_suffix}",
         ]
         if report.errors:
             lines.append("- Hinweise: " + "; ".join(report.errors))
@@ -537,6 +572,7 @@ class ProactiveController:
             f"- Background-Radar (read-only): `{'an' if cfg.background_radar.enabled else 'aus'}` "
             f"(Quellen={radar_sources}{funnel_part}, Auto/API={'an' if cfg.background_radar.scan_api_sessions else 'aus'}, "
             f"Intervall={cfg.background_radar.interval_hours}h, "
+            f"Inbox-TTL={'aus' if cfg.background_radar.proposal_expire_days <= 0 else f'{cfg.background_radar.proposal_expire_days}d'}, "
             f"Aktiv-Push={'an' if cfg.background_radar.notify_via_gateway else 'aus'}/{cfg.background_radar.notify_channel}, "
             f"Desktop-Hinweis={'an' if cfg.background_radar.desktop_nudge_on_chat else 'aus'})",
             f"- Inbox offen: `{stats['open_proposals']}` | Gemerkte Ablehnungen: `{stats['active_declines']}` "
@@ -627,7 +663,7 @@ class ProactiveController:
             "**`/proact` Befehle:**",
             "- `/proact status` — aktueller Status & Zähler",
             "- `/proact mode <off|shadow|suggest|full>` — Modus umschalten",
-            "- `/proact inbox [list|accept <id>|snooze <id> <2h|morgen>|dismiss <id>|decline <id>]` — Radar-Vorschläge",
+            "- `/proact inbox [list|accept <id>|snooze <id> <2h|morgen>|dismiss <id>|decline <id>|ttl <tage|off>]` — Radar-Vorschläge",
             "- `/proact quiet [HH:MM-HH:MM|off]` — Ruhezeiten (Quiet Hours) live anpassen",
             "- `/proact scan` — Read-Only Radar-Scan sofort ausführen",
             "- `/proact radar <on|off>` — periodischen Idle-Scanner an-/abschalten",

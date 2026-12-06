@@ -99,6 +99,8 @@ class ScanReport:
     pushed_count: int
     push_note: str
     errors: tuple[str, ...]
+    resolved_count: int = 0
+    expired_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -249,16 +251,30 @@ class BackgroundRadar:
         pushed = f", pushed {report.pushed_count}" if report.pushed_count else ""
         return f"{len(report.created_ids)} new proposal(s){pushed}"
 
+    def cleanup_expired_proposals(self, *, now_ts: Optional[int] = None) -> int:
+        """Expire stale open proposals past ``proposal_expire_days`` (0 tokens, preserves active snoozes)."""
+        cfg = self._get_config()
+        if cfg.is_off:
+            return 0
+        days = int(cfg.background_radar.proposal_expire_days)
+        if days <= 0:
+            return 0
+        now = int(self._now_provider().timestamp()) if now_ts is None else int(now_ts)
+        return self._store.expire_stale_proposals(max_age_days=days, now_ts=now)
+
     def flush_pending_pushes(self) -> tuple[int, str]:
-        """Deliver open proposals deferred earlier (e.g. during quiet hours) as soon as allowed.
+        """Deliver open proposals deferred earlier (e.g. quiet hours / snooze) and expire stale items.
 
         Zero LLM tokens when nothing is pending or quiet hours are still active.
         """
         cfg = self._get_config()
-        if not cfg.is_active or not cfg.background_radar.notify_via_gateway:
+        if cfg.is_off:
             return 0, ""
         now_dt = self._now_provider()
         now_ts = int(now_dt.timestamp())
+        self.cleanup_expired_proposals(now_ts=now_ts)
+        if not cfg.is_active or not cfg.background_radar.notify_via_gateway:
+            return 0, ""
         return self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
 
     def ingest_external_finding(
@@ -401,25 +417,28 @@ class BackgroundRadar:
 
         now_dt = self._now_provider()
         now_ts = int(now_dt.timestamp())
+        expired_count = self.cleanup_expired_proposals(now_ts=now_ts)
         home = self._hermes_home_provider()
         jobs = read_cron_jobs_snapshot(home)
 
         scanned: list[str] = []
         candidates: list[CandidateProposal] = []
         errors: list[str] = []
+        clean_source_fps: dict[str, set[str]] = {}
 
         for source in radar_cfg.sources:
             if source == "cron_health":
                 scanned.append("cron_health")
-                candidates.extend(
-                    self._scan_cron_health(
-                        jobs,
-                        home=home,
-                        now_dt=now_dt,
-                        stale_grace_hours=radar_cfg.stale_job_grace_hours,
-                        stale_ticker_minutes=radar_cfg.stale_ticker_minutes,
-                    )
+                cron_found = self._scan_cron_health(
+                    jobs,
+                    home=home,
+                    now_dt=now_dt,
+                    stale_grace_hours=radar_cfg.stale_job_grace_hours,
+                    stale_ticker_minutes=radar_cfg.stale_ticker_minutes,
                 )
+                candidates.extend(cron_found)
+                if _cron_jobs_snapshot_clean(home, jobs):
+                    clean_source_fps["cron_health"] = {c.fingerprint for c in cron_found}
             elif source == "recent_sessions":
                 scanned.append("recent_sessions")
                 found, err = self._scan_recent_sessions(
@@ -442,6 +461,8 @@ class BackgroundRadar:
                 )
                 candidates.extend(found)
                 errors.extend(md_errors)
+                if not md_errors and self.discover_vault_paths(cfg):
+                    clean_source_fps["markdown_tasks"] = {c.fingerprint for c in found}
             elif source == "mcp_sources":
                 scanned.append("mcp_sources")
                 found, mcp_errors = self._scan_mcp_sources(radar_cfg.mcp_allowlist)
@@ -456,6 +477,11 @@ class BackgroundRadar:
             )
             candidates.extend(peer_found)
             errors.extend(peer_errors)
+            err_blob = " ".join(peer_errors)
+            for peer in radar_cfg.aggregate_profiles:
+                if f"peer:{peer}" not in err_blob and self.resolve_peer_ledger_path(peer, home=home) is not None:
+                    src_name = f"peer:{peer}"
+                    clean_source_fps[src_name] = {c.fingerprint for c in peer_found if c.source == src_name}
 
         created_ids: list[int] = []
         skipped_declined = 0
@@ -506,6 +532,14 @@ class BackgroundRadar:
                     now_ts=now_ts,
                 )
 
+        resolved_count = 0
+        for src_name, active_fps in clean_source_fps.items():
+            resolved_count += self._store.resolve_stale_source_proposals(
+                source=src_name,
+                active_fingerprints=active_fps,
+                now_ts=now_ts,
+            )
+
         pushed_count = 0
         push_note = ""
         if allow_push:
@@ -519,6 +553,8 @@ class BackgroundRadar:
             pushed_count=pushed_count,
             push_note=push_note,
             errors=tuple(errors),
+            resolved_count=resolved_count,
+            expired_count=expired_count,
         )
 
     def _maybe_push_unnotified(
@@ -1024,6 +1060,20 @@ class BackgroundRadar:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
+
+
+def _cron_jobs_snapshot_clean(home: Path, jobs: list[dict[str, Any]]) -> bool:
+    """Return True if ``cron/jobs.json`` either does not exist or parsed without error."""
+    jobs_file = home / "cron" / "jobs.json"
+    if not jobs_file.is_file():
+        return True
+    if jobs:
+        return True
+    try:
+        data = json.loads(jobs_file.read_text(encoding="utf-8"))
+        return isinstance(data, (dict, list))
+    except (OSError, ValueError):
+        return False
 
 
 def resolve_home_channel_origin(cfg: ProactiveConfig) -> Optional[dict[str, Any]]:

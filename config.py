@@ -137,6 +137,7 @@ class BackgroundRadarConfig:
     notify_user_id: str = ""
     stale_job_grace_hours: float = 2.0
     stale_ticker_minutes: int = 30
+    proposal_expire_days: int = 7
     aggregate_profiles: Tuple[str, ...] = ()
 
 
@@ -271,6 +272,7 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         notify_user_id=str(br.get("notify_user_id") or "").strip(),
         stale_job_grace_hours=_as_float(br.get("stale_job_grace_hours"), 2.0, minimum=0.25, maximum=168.0),
         stale_ticker_minutes=_as_int(br.get("stale_ticker_minutes"), 30, minimum=5, maximum=1440),
+        proposal_expire_days=_as_int(br.get("proposal_expire_days"), 7, minimum=0, maximum=365),
         aggregate_profiles=agg_profiles,
     )
 
