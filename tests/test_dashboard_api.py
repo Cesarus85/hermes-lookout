@@ -218,40 +218,21 @@ class TestLookoutDashboardApi(unittest.TestCase):
         self.assertTrue(raw_after["plugins"]["entries"]["hermes-lookout"]["allow_gateway_injection"])
         self.assertEqual(hashlib.sha256((self.home / "SOUL.md").read_bytes()).hexdigest(), soul_before)
 
-    def test_readonly_calendar_discovery_and_warmup_never_mutate_token(self):
-        token_file = self.home / "google_token.json"
-        token_payload = json.dumps({
-            "token": "valid-tok",
-            "expiry": (self.now + timedelta(hours=2)).isoformat(),
-            "scopes": ["https://www.googleapis.com/auth/calendar"],
-        })
-        token_file.write_text(token_payload, encoding="utf-8")
-
-        seen: list[tuple[str, str]] = []
-
-        class _FakeResp:
-            def __init__(self, body: str) -> None:
-                self._b = body.encode("utf-8")
-            def read(self, _n: int = -1) -> bytes:
-                return self._b
-            def __enter__(self):
-                return self
-            def __exit__(self, *_a):
-                return False
-
-        def _fake_opener(req, timeout=15):
-            seen.append((req.get_method(), req.full_url))
-            return _FakeResp(json.dumps({
-                "items": [
-                    {"id": "alice@example.org", "summary": "Alice", "primary": True, "accessRole": "owner"},
-                    {"id": "fam@group.calendar.google.com", "summary": "Family", "accessRole": "reader"},
-                ]
-            }))
+    def test_readonly_calendar_discovery_and_warmup_delegate_without_reading_token_files(self):
+        # Verify LookoutDashboardService never needs or touches any credential/token file on disk
+        def _fake_discover(_home, **_kw):
+            return (
+                [
+                    {"id": "alice@example.org", "summary": "Alice", "primary": "true", "access_role": "owner"},
+                    {"id": "fam@group.calendar.google.com", "summary": "Family", "primary": "false", "access_role": "reader"},
+                ],
+                None,
+            )
 
         svc = dash_api.LookoutDashboardService(
             home_provider=lambda: self.home,
             now_provider=lambda: self.now,
-            calendar_discover_fn=lambda home, **kw: dash_api._discover_google_calendars_readonly(home, opener=_fake_opener, **kw),
+            calendar_discover_fn=_fake_discover,
             warmup_fn=lambda _h, _s: ([{"email": "coach@club.example", "name": "Coach", "count": 4}], 50, "himalaya", None),
         )
         cal_res = svc.discover_calendars()
@@ -259,12 +240,20 @@ class TestLookoutDashboardApi(unittest.TestCase):
         self.assertEqual(len(cal_res["calendars"]), 2)
         self.assertTrue(cal_res["calendars"][0]["active"])
         self.assertFalse(cal_res["calendars"][1]["active"])
-        self.assertEqual(seen[0][0], "GET")
-        self.assertEqual(token_file.read_text(encoding="utf-8"), token_payload)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["SOUL.md", "config.yaml"])
 
         warm_res = svc.run_contact_warmup()
         self.assertTrue(warm_res["ok"])
         self.assertEqual(warm_res["candidates"][0]["email"], "coach@club.example")
+
+        # Without companion installed and no injected discover fn, fails gracefully with Hermes auth guidance
+        svc_plain = dash_api.LookoutDashboardService(
+            home_provider=lambda: self.home,
+            now_provider=lambda: self.now,
+        )
+        cal_missing = svc_plain.discover_calendars()
+        self.assertFalse(cal_missing["ok"])
+        self.assertIn("hermes auth add", cal_missing["error"])
 
 
 if __name__ == "__main__":

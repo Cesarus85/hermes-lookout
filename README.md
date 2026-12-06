@@ -165,9 +165,9 @@ hermes lookout mode suggest
 
 | Surface | Scope & Guarantees |
 | --- | --- |
-| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout` (plus `hermes-lookout-comms` rules via Dashboard UI) inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, or `google_token.json`. |
-| **Local files read (read-only)** | `cron/jobs.json`, `state.db` (`?mode=ro`), optional Markdown task vaults, optional sibling profile `ledger.db` (`?mode=ro`), and optional `hermes-lookout-comms/comms.db` (`?mode=ro`). |
-| **External network calls** | None during core scanning/gating. Optional Telegram inline cards use your already-configured Hermes Telegram adapter; optional Dashboard Google Calendar discovery performs strictly HTTP `GET` to `googleapis.com/calendar/v3` (refreshing OAuth tokens purely in RAM). |
+| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout` (plus `hermes-lookout-comms` rules via Dashboard UI) inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, or `auth.json`. |
+| **Local files read (read-only)** | `cron/jobs.json`, `state.db` (`?mode=ro`), optional Markdown task vaults, optional sibling profile `ledger.db` (`?mode=ro`), and optional `hermes-lookout-comms/comms.db` (`?mode=ro`). Never reads `.env`, `auth.json`, keychains, or third-party token files directly. |
+| **External network calls** | None during core scanning/gating. Optional Telegram inline cards use your already-configured Hermes Telegram adapter; optional Dashboard Google Calendar discovery delegates to `hermes-lookout-comms` via Hermes's managed `oauth:` grant (`credentialed_provider_request`). |
 | **Safe default** | Starts in `shadow` mode (0 user-facing messages, 0 background LLM tokens). Cleanly removable via `hermes lookout teardown --purge`. |
 
 ---

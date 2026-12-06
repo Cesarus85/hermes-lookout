@@ -6,9 +6,10 @@ Safety & zero-residue invariants:
 - Config updates mutate ONLY ``plugins.entries.hermes-lookout.settings.*`` and
   ``plugins.entries.hermes-lookout-comms.settings.*`` inside ``<HERMES_HOME>/config.yaml``
   via atomic temp-file replacement — never touching ``SOUL.md``, ``MEMORY.md``,
-  ``cron/jobs.json``, ``google_token.json``, or unrelated config keys.
-- Calendar discovery (``/comms/calendars/discover``) performs strictly read-only HTTP ``GET``
-  against Google Calendar API v3 (refreshing expired access tokens strictly in RAM).
+  ``cron/jobs.json``, ``auth.json``, or unrelated config keys.
+- Calendar discovery (``/comms/calendars/discover``) delegates to the installed
+  ``hermes-lookout-comms`` companion (which uses Hermes's official ``oauth:`` grant via
+  ``credentialed_provider_request`` — never reading credential files directly).
 - Contact warmup (``/comms/warmup``) inspects ONLY envelope ``From`` + ``Date`` headers
   (never fetches bodies, never sets ``\\Seen``, never auto-enables anything).
 """
@@ -27,8 +28,6 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Optional
-import urllib.parse
-import urllib.request
 
 try:
     import yaml  # type: ignore[import-untyped]
@@ -328,103 +327,6 @@ def _load_comms_companion_module(home: Path, module_name: str) -> Any:
     return sub_mod
 
 
-def _discover_google_calendars_readonly(
-    home: Path,
-    *,
-    token_path_override: str = "",
-    now_dt: Optional[datetime] = None,
-    opener: Optional[Callable[..., Any]] = None,
-) -> tuple[list[dict[str, str]], Optional[str]]:
-    """Strictly read-only HTTP GET Google Calendar discovery (never rewrites ``google_token.json``)."""
-    token_file = Path(token_path_override).expanduser() if token_path_override else (home / "google_token.json")
-    if not token_file.is_file():
-        return [], "No google_token.json found in this profile."
-    try:
-        data = json.loads(token_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return [], f"google_token.json unreadable: {exc}"
-    if not isinstance(data, dict):
-        return [], "google_token.json has unexpected format."
-
-    now = now_dt or datetime.now().astimezone()
-    fetch = opener or urllib.request.urlopen
-    access_token = str(data.get("token") or "").strip()
-
-    # Check token expiry and refresh strictly in memory if expired
-    needs_refresh = not access_token
-    expiry_raw = str(data.get("expiry") or "").strip()
-    if expiry_raw and not needs_refresh:
-        try:
-            iso = expiry_raw[:-1] + "+00:00" if expiry_raw.endswith("Z") else expiry_raw
-            exp_dt = datetime.fromisoformat(iso)
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            if exp_dt <= (now.astimezone(timezone.utc) + timedelta(seconds=90)):
-                needs_refresh = True
-        except ValueError:
-            pass
-
-    if needs_refresh:
-        refresh_token = str(data.get("refresh_token") or "").strip()
-        client_id = str(data.get("client_id") or "").strip()
-        client_secret = str(data.get("client_secret") or "").strip()
-        token_uri = str(data.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
-        if not (refresh_token and client_id and client_secret):
-            return [], "Access token expired and refresh credentials are missing."
-        if not token_uri.startswith("https://"):
-            return [], "Invalid token_uri (must be https://)."
-        body = urllib.parse.urlencode({
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            token_uri,
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "hermes-lookout/0.9"},
-        )
-        try:
-            with fetch(req, timeout=15) as resp:
-                refreshed = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except Exception as exc:
-            return [], f"OAuth token refresh failed: {str(exc)[:140]}"
-        access_token = str(refreshed.get("access_token") or "").strip()
-        if not access_token:
-            return [], "OAuth token refresh returned no access_token."
-
-    url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=50"
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={"Authorization": f"Bearer {access_token}", "User-Agent": "hermes-lookout/0.9"},
-    )
-    try:
-        with fetch(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
-        return [], f"Calendar list GET failed: {str(exc)[:160]}"
-
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        return [], None
-    out: list[dict[str, str]] = []
-    for item in items:
-        if not isinstance(item, dict) or item.get("deleted"):
-            continue
-        cid = str(item.get("id") or "").strip()
-        if not cid:
-            continue
-        out.append({
-            "id": cid,
-            "summary": str(item.get("summaryOverride") or item.get("summary") or cid).strip(),
-            "primary": "true" if item.get("primary") else "false",
-            "access_role": str(item.get("accessRole") or "").strip(),
-        })
-    return out, None
-
-
 class LookoutDashboardService:
     """Profile-scoped service powering both Web Dashboard and Desktop Panel APIs."""
 
@@ -588,7 +490,7 @@ class LookoutDashboardService:
                 "calendar_ids": cal_ids,
                 "lookahead_hours": int(c_cal.get("lookahead_hours", 48)),
                 "recorded_findings": _count_comms_findings_ro(home),
-                "has_google_oauth": (home / "google_token.json").is_file(),
+                "has_google_oauth": comms_installed,
             },
         }
 
@@ -850,21 +752,34 @@ class LookoutDashboardService:
     def discover_calendars(self) -> dict[str, Any]:
         home = self._home()
         raw_cfg = _read_yaml_config(home)
-        c_cal = (
+        c_set = (
             (raw_cfg.get("plugins") or {})
             .get("entries", {})
             .get("hermes-lookout-comms", {})
             .get("settings", {})
-            .get("calendar", {})
         )
-        token_override = str(c_cal.get("google_token_path") or "").strip() if isinstance(c_cal, dict) else ""
+        c_cal = c_set.get("calendar") if isinstance(c_set, dict) and isinstance(c_set.get("calendar"), dict) else {}
         active_ids = set(
             str(cid).strip()
-            for cid in ((c_cal.get("calendar_ids") if isinstance(c_cal, dict) else None) or ["primary"])
+            for cid in (c_cal.get("calendar_ids") or ["primary"])
             if str(cid).strip()
         )
-        discover = self._calendar_discover_fn or _discover_google_calendars_readonly
-        cals, err = discover(home, token_path_override=token_override, now_dt=self._now_provider())
+        if self._calendar_discover_fn is not None:
+            cals, err = self._calendar_discover_fn(home, now_dt=self._now_provider())
+        else:
+            cfg_mod = _load_comms_companion_module(home, "config")
+            cal_mod = _load_comms_companion_module(home, "calendar_reader")
+            if cfg_mod is None or cal_mod is None or not hasattr(cal_mod, "list_google_calendars"):
+                return {
+                    "ok": False,
+                    "error": (
+                        "Install hermes-lookout-comms and sign in via "
+                        "`hermes auth add hermes-lookout-comms:google-calendar` to discover Google Calendars."
+                    ),
+                    "calendars": [],
+                }
+            comms_cfg = cfg_mod.load_comms_config(c_set if isinstance(c_set, dict) else {})
+            cals, err = cal_mod.list_google_calendars(comms_cfg.calendar, now_dt=self._now_provider())
         if err:
             return {"ok": False, "error": err, "calendars": []}
         enriched = [
