@@ -3,7 +3,7 @@
 #   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout/main/hermes-pack.yaml
 pack_version: 1
 name: hermes-lookout-pack
-version: "0.9.2"
+version: "1.0.0"
 author: "Stefan Maier (Cesarus85)"
 description: >-
   Cleanly toggleable zero-residue proactivity guard, anti-noise delivery gate,
@@ -11,4 +11,4 @@ description: >-
   0-token read-only radar for Hermes Agent (starts safely in shadow mode).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
-    ref: "6bbd60b58fe50c0a91b69e28d62f6994dbccb129"
+    ref: "9351063e22a53c29ab195af097343bd529cc187d"
