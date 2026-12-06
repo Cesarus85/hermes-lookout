@@ -85,6 +85,8 @@ class ProactiveController:
         set_notify_channel: Optional[Callable[[str], None]] = None,
         set_notify_limit: Optional[Callable[[int], None]] = None,
         set_adaptive_silence: Optional[Callable[[bool], None]] = None,
+        set_telegram_buttons: Optional[Callable[[bool], None]] = None,
+        telegram_buttons_connected: Optional[Callable[[], bool]] = None,
         set_quiet_hours: Optional[Callable[[str], None]] = None,
         set_proposal_expire_days: Optional[Callable[[int], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
@@ -105,6 +107,8 @@ class ProactiveController:
         self._set_notify_channel = set_notify_channel
         self._set_notify_limit = set_notify_limit
         self._set_adaptive_silence = set_adaptive_silence
+        self._set_telegram_buttons = set_telegram_buttons
+        self._telegram_buttons_connected = telegram_buttons_connected or (lambda: False)
         self._set_quiet_hours = set_quiet_hours
         self._set_proposal_expire_days = set_proposal_expire_days
         self._set_desktop_nudge = set_desktop_nudge
@@ -397,6 +401,18 @@ class ProactiveController:
             enabled = args[1].lower() == "on"
             self._set_adaptive_silence(enabled)
             return f"Adaptive silence backoff is now **`{'on' if enabled else 'off'}`**."
+        if sub == "buttons":
+            if len(args) < 2 or args[1].lower() not in {"on", "off"}:
+                live = "connected" if self._telegram_buttons_connected() else "standby"
+                return (
+                    f"One-tap Telegram inline buttons: `{'on' if cfg.telegram_inline_buttons else 'off'}` "
+                    f"(bridge: `{live}`). Usage: `/lookout notify buttons on|off`"
+                )
+            if self._set_telegram_buttons is None:
+                return "Telegram inline button setting is not configured."
+            enabled = args[1].lower() == "on"
+            self._set_telegram_buttons(enabled)
+            return f"One-tap Telegram inline buttons are now **`{'on' if enabled else 'off'}`**."
         if sub == "desktop":
             if len(args) < 2 or args[1].lower() not in {"on", "off"}:
                 return f"Interactive Desktop/App nudge on next chat: `{'on' if cfg.desktop_nudge_on_chat else 'off'}` (usage: `/lookout notify desktop on|off`)."
@@ -411,13 +427,15 @@ class ProactiveController:
             perm = "granted" if self._gateway_injection_allowed() else "not granted yet"
             limit_label = "unlimited" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/day"
             unanswered, _ = self._store.get_adaptive_push_state()
+            btn_live = "connected" if self._telegram_buttons_connected() else "standby"
             return (
                 f"Active radar notifications: `{'on' if cfg.notify_via_gateway else 'off'}` "
                 f"(channel: `{cfg.notify_channel}`, home channel: `{target_str}`, "
+                f"telegram buttons: `{'on' if cfg.telegram_inline_buttons else 'off'}` [{btn_live}], "
                 f"desktop nudge: `{'on' if cfg.desktop_nudge_on_chat else 'off'}`, "
                 f"adaptive silence: `{'on' if cfg.adaptive_silence else 'off'}` [unanswered={unanswered}], "
                 f"limit: `{limit_label}`, gateway permission: `{perm}`).\n"
-                "Usage: `/lookout notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off> | adaptive <on|off>`"
+                "Usage: `/lookout notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off> | adaptive <on|off> | buttons <on|off>`"
             )
         if self._set_notify_enabled is None:
             return "Notify toggle is not configured in this runtime."
@@ -592,6 +610,7 @@ class ProactiveController:
             f"(sources={radar_sources}{funnel_part}, api_sessions={'on' if cfg.background_radar.scan_api_sessions else 'off'}, "
             f"interval={cfg.background_radar.interval_hours}h, inbox_ttl={ttl_label}, "
             f"adaptive={'on' if cfg.background_radar.adaptive_silence else 'off'}, "
+            f"buttons={'on' if cfg.background_radar.telegram_inline_buttons else 'off'}, "
             f"push={'on' if cfg.background_radar.notify_via_gateway else 'off'}/{cfg.background_radar.notify_channel}, "
             f"desktop_nudge={'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'})",
             f"- Open inbox items: `{stats['open_proposals']}` | Remembered declines: `{stats['active_declines']}` "
@@ -629,6 +648,7 @@ class ProactiveController:
             f"  scan_api_sessions:      {'on (read-only)' if cfg.background_radar.scan_api_sessions else 'off'}",
             f"  inbox_auto_ttl:         {ttl_label}",
             f"  adaptive_silence:       {'on' if cfg.background_radar.adaptive_silence else 'off'} (unanswered_pushes={unanswered})",
+            f"  telegram_inline_buttons:{' on' if cfg.background_radar.telegram_inline_buttons else ' off'} (bridge={'connected' if self._telegram_buttons_connected() else 'standby'})",
             f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (channel={cfg.background_radar.notify_channel}, target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
             f"  desktop_on_chat_nudge:  {'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'} (active_desktop_session={'yes' if desktop_sid else 'none'})",
             f"  gateway_injection:      {gw_perm}",
@@ -690,7 +710,7 @@ class ProactiveController:
             "- `/lookout quiet [HH:MM-HH:MM|off]` — view or change quiet hours live",
             "- `/lookout scan` — run a read-only radar scan immediately",
             "- `/lookout radar <on|off>` — toggle periodic idle radar scanner",
-            "- `/lookout notify <on|off|test|channel|limit|desktop|adaptive>` — configure proactive notifications",
+            "- `/lookout notify <on|off|test|channel|limit|desktop|adaptive|buttons>` — configure proactive notifications",
             "- `/lookout car <on|off>` — toggle read-only scanning of API/voice sessions",
             "- `/lookout funnel [list|add <profile>|remove <profile>|clear]` — read-only multi-profile triage funnel",
             "- `/lookout declines [list|forget <id>|clear]` — inspect or clear remembered declines",
@@ -713,7 +733,7 @@ class ProactiveController:
         sub.add_parser("scan", help="Run a read-only background radar scan immediately")
         p_radar = sub.add_parser("radar", help="Toggle periodic read-only idle scanner (on | off)")
         p_radar.add_argument("state", choices=["on", "off"])
-        p_notify = sub.add_parser("notify", help="Control active notifications (on | off | test | channel | limit | desktop)")
+        p_notify = sub.add_parser("notify", help="Control active notifications (on | off | test | channel | limit | desktop | adaptive | buttons)")
         p_notify.add_argument("args", nargs="+")
         p_car = sub.add_parser("car", help="Toggle read-only radar scanning of API/voice sessions (on | off)")
         p_car.add_argument("state", choices=["on", "off"])

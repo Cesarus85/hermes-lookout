@@ -31,7 +31,7 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 
 ---
 
-## Features Explained (`v0.7.0`)
+## Features Explained (`v0.8.0`)
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:
@@ -57,7 +57,10 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
 - **Priority Tiers & Adaptive Silence (`/lookout notify adaptive on|off`):**
   - Deterministic 0-token priority classification (`high`: VIP mail, Mail↔Calendar clash, failed/stalled cron; `normal`: actionable mail, upcoming event, overdue task; `low`: chat follow-up cue).
   - If previous pushes go unanswered, non-high pushes automatically back off (`30m → 2h → 4h`) until you reply in chat — keeping Lookout calm when you're busy, while `high` priority alerts still come through promptly.
-- **Messaging Push (`auto` / `telegram` / `both`):** Sends concise briefs to your configured Home Channel (e.g. `TELEGRAM_HOME_CHANNEL`) outside quiet hours, bounded by a configurable daily push cap (`/lookout notify limit <0..100>`, default `5/day`, `0` = unlimited). Requires `allow_gateway_injection: true` under `plugins.entries.hermes-lookout` in `config.yaml`.
+- **One-Tap Telegram Inline Action Buttons (`/lookout notify buttons on|off`, default `on`):**
+  - When delivering to Telegram, sends a crisp **0-token** HTML card with direct action buttons underneath: **`💬 Handle`** (hands the item to your assistant for a conversational turn), **`⏰ 2h`**, **`🌅 Tomorrow`**, **`✓ Done`**, and **`🚫 Decline`** (permanently remembers in `/lookout declines`).
+  - Uses Hermes's native scoped Telegram callback API (`pattern=r"^lookout:"`, zero interference with core buttons), enforces fail-closed owner verification, resets Adaptive Silence on tap, updates the card cleanly in place (even after a gateway restart), and falls back automatically to standard text briefs on non-Telegram platforms or when disabled.
+- **Messaging Push (`auto` / `telegram` / `both`):** Sends concise cards/briefs to your configured Home Channel (e.g. `TELEGRAM_HOME_CHANNEL`) outside quiet hours, bounded by a configurable daily push cap (`/lookout notify limit <0..100>`, default `5/day`, `0` = unlimited). Requires `allow_gateway_injection: true` under `plugins.entries.hermes-lookout` in `config.yaml` for conversational fallback & `💬 Handle` turns.
 - **Interactive Desktop / Mobile App Nudge (`desktop` / `both`):** Surfaces unseen open findings once as an interactive in-chat `pre_llm_call` context note during your next chat turn so the hint lives in real chat history and you can reply directly.
 - **5-Minute Deferred & Snooze Flusher (0 tokens):** Findings parked during quiet hours or snoozed with `/lookout inbox snooze <id> <30m|2h|1d|evening|tomorrow|HH:MM>` are automatically flushed within minutes once quiet hours or the snooze deadline end.
 - **Live Quiet Hours (`/lookout quiet`):** Adjust quiet hours directly in chat (e.g. `/lookout quiet 23:00-07:00` or `/lookout quiet off`) without editing YAML.
@@ -119,7 +122,7 @@ hermes --profile <profile-name> plugins pack install https://raw.githubuserconte
 | `/lookout quiet [HH:MM-HH:MM\|off]` | View or update quiet hours live |
 | `/lookout scan` | Trigger a read-only background radar scan immediately |
 | `/lookout radar <on\|off>` | Toggle the periodic idle radar scanner |
-| `/lookout notify <on\|off\|test\|channel\|limit\|desktop\|adaptive>` | Configure proactive Telegram/App delivery, adaptive silence & send a test notification |
+| `/lookout notify <on\|off\|test\|channel\|limit\|desktop\|adaptive\|buttons>` | Configure proactive Telegram/App delivery, inline buttons, adaptive silence & send an interactive test card |
 | `/lookout car <on\|off>` | Toggle read-only radar scanning of API/voice sessions (surfaces stay passive) |
 | `/lookout funnel [list\|add\|remove\|clear]` | Aggregate open findings from sibling Hermes profiles read-only |
 | `/lookout declines [list\|forget <id>\|clear]` | Inspect or clear remembered declined topics |

@@ -32,6 +32,7 @@ class FakePluginContext:
         self.commands: dict = {}
         self.cli_commands: dict = {}
         self.tools: dict = {}
+        self.telegram_handlers: list = []
         self.idle_tasks: dict = {}
         self.unload_callbacks: list = []
         self.cron_exec = None
@@ -70,6 +71,9 @@ class FakePluginContext:
     def register_tool(self, name, toolset, schema, handler, **kwargs):
         self.tools[name] = (toolset, schema, handler, kwargs)
 
+    def register_telegram_handler(self, factory):
+        self.telegram_handlers.append(factory)
+
     def register_idle_task(self, name, fn, *, interval_hours, min_idle_hours=2.0, first_run="defer"):
         self.idle_tasks[name] = (fn, interval_hours, min_idle_hours, first_run)
 
@@ -84,6 +88,7 @@ class FakePluginContext:
         self.commands.clear()
         self.cli_commands.clear()
         self.tools.clear()
+        self.telegram_handlers.clear()
         self.idle_tasks.clear()
         self.unload_callbacks.clear()
 
@@ -136,6 +141,7 @@ class TestZeroResidueLifecycle(unittest.TestCase):
                 transform = ctx.hooks["transform_llm_output"][0][0]
                 slash = ctx.commands["lookout"]
                 self.assertIn("lookout_inbox", ctx.tools)
+                self.assertEqual(len(ctx.telegram_handlers), 1)
                 tool_handler = ctx.tools["lookout_inbox"][2]
                 tool_status = json.loads(tool_handler({"action": "status"}))
                 self.assertTrue(tool_status["ok"])

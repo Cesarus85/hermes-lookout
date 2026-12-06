@@ -19,6 +19,7 @@ from .config import ProactiveConfig, read_config_from_ctx
 from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
 from .store import ProactiveStore
+from .telegram_buttons import TelegramButtonBridge
 from .tools import (
     LOOKOUT_INBOX_SCHEMA,
     LOOKOUT_INBOX_TOOL_NAME,
@@ -26,7 +27,7 @@ from .tools import (
     build_lookout_inbox_handler,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 
 def _start_deferred_push_flusher(
@@ -72,6 +73,9 @@ def register(ctx: Any) -> None:
 
     def _set_adaptive_silence(enabled: bool) -> None:
         ctx.set_config("background_radar.adaptive_silence", bool(enabled))
+
+    def _set_telegram_buttons(enabled: bool) -> None:
+        ctx.set_config("background_radar.telegram_inline_buttons", bool(enabled))
 
     def _set_quiet_hours(raw: str) -> None:
         ctx.set_config("delivery_gate.quiet_hours", str(raw))
@@ -164,6 +168,8 @@ def register(ctx: Any) -> None:
         guard.clear_runtime_state()
         radar.clear_runtime_state()
 
+    tg_bridge_holder: list[TelegramButtonBridge] = []
+
     controller = ProactiveController(
         store=store,
         get_config=_get_config,
@@ -176,12 +182,28 @@ def register(ctx: Any) -> None:
         set_notify_channel=_set_notify_channel,
         set_notify_limit=_set_notify_limit,
         set_adaptive_silence=_set_adaptive_silence,
+        set_telegram_buttons=_set_telegram_buttons,
+        telegram_buttons_connected=lambda: bool(tg_bridge_holder and tg_bridge_holder[0].is_connected),
         set_quiet_hours=_set_quiet_hours,
         set_proposal_expire_days=_set_proposal_expire_days,
         set_desktop_nudge=_set_desktop_nudge,
         set_car_scan=_set_car_scan,
         set_aggregate_profiles=_set_aggregate_profiles,
         gateway_injection_allowed=_gateway_injection_allowed,
+    )
+
+    tg_bridge = TelegramButtonBridge(
+        store=store,
+        controller=controller,
+        get_config=_get_config,
+        resolve_target=radar.resolve_notify_target,
+        on_user_interaction=lambda plat: radar.on_user_interaction(platform=plat),
+        inject_origin_provider=_inject_origin_safe if hasattr(ctx, "inject_message") else None,
+    )
+    tg_bridge_holder.append(tg_bridge)
+    radar.set_telegram_senders(
+        card_sender=tg_bridge.send_proposals_card,
+        test_card_sender=tg_bridge.send_test_card,
     )
 
     # 1. System-prompt section (in-memory only; empty string in off/shadow/passive surfaces)
@@ -275,6 +297,13 @@ def register(ctx: Any) -> None:
         handler_fn=controller.handle_cli,
     )
 
+    # 4b. Native Telegram one-tap inline button handler (gracefully skipped in host-isolation / non-Telegram)
+    if hasattr(ctx, "register_telegram_handler"):
+        try:
+            ctx.register_telegram_handler(tg_bridge.build_handler_factory())
+        except Exception:
+            pass
+
     # 5. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
     stop_event = threading.Event()
     if hasattr(ctx, "register_idle_task"):
@@ -322,6 +351,8 @@ def register(ctx: Any) -> None:
     # 6. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
         stop_event.set()
+        tg_bridge.detach()
+        radar.set_telegram_senders(card_sender=None, test_card_sender=None)
         _clear_all_runtime()
         store.close()
 

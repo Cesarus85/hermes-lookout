@@ -132,6 +132,7 @@ class BackgroundRadarConfig:
     notify_channel: str = "auto"      # auto | telegram | desktop | both
     desktop_nudge_on_chat: bool = True
     adaptive_silence: bool = True     # Back off non-high pushes when prior pushes go unanswered
+    telegram_inline_buttons: bool = True  # Send 0-token Telegram cards with one-tap action buttons
     max_pushes_per_day: int = 5
     notify_platform: str = ""
     notify_chat_id: str = ""
@@ -268,6 +269,7 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         notify_channel=notify_channel,
         desktop_nudge_on_chat=_as_bool(br.get("desktop_nudge_on_chat"), True),
         adaptive_silence=_as_bool(br.get("adaptive_silence"), True),
+        telegram_inline_buttons=_as_bool(br.get("telegram_inline_buttons"), True),
         max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 5, minimum=0, maximum=100),
         notify_platform=str(br.get("notify_platform") or "").strip().lower(),
         notify_chat_id=str(br.get("notify_chat_id") or "").strip(),

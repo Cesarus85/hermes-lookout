@@ -156,6 +156,8 @@ class BackgroundRadar:
         inject_origin_provider: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
         inject_session_provider: Optional[Callable[[str, str], bool]] = None,
         post_message_provider: Optional[Callable[[str], bool]] = None,
+        telegram_card_sender: Optional[Callable[[str, Sequence[Mapping[str, Any]]], bool]] = None,
+        telegram_test_card_sender: Optional[Callable[[str], bool]] = None,
         origin_resolver: Optional[Callable[[ProactiveConfig], Optional[dict[str, Any]]]] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
@@ -166,11 +168,24 @@ class BackgroundRadar:
         self._inject_origin_provider = inject_origin_provider
         self._inject_session_provider = inject_session_provider
         self._post_message_provider = post_message_provider
+        self._telegram_card_sender = telegram_card_sender
+        self._telegram_test_card_sender = telegram_test_card_sender
         self._origin_resolver = origin_resolver or resolve_home_channel_origin
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
         self._lock = threading.RLock()
         self._last_desktop_session_id: str = ""
         self._last_desktop_seen_mono: float = 0.0
+
+    def set_telegram_senders(
+        self,
+        *,
+        card_sender: Optional[Callable[[str, Sequence[Mapping[str, Any]]], bool]] = None,
+        test_card_sender: Optional[Callable[[str], bool]] = None,
+    ) -> None:
+        """Attach or detach live Telegram inline-button card senders."""
+        with self._lock:
+            self._telegram_card_sender = card_sender
+            self._telegram_test_card_sender = test_card_sender
 
     def clear_runtime_state(self) -> None:
         with self._lock:
@@ -426,11 +441,25 @@ class BackgroundRadar:
         return resolved
 
     def send_test_notification(self) -> tuple[bool, str]:
-        """Send one controlled test proactive brief to the resolved home channel."""
+        """Send one controlled test proactive brief (or interactive Telegram button card) to the home channel."""
         cfg = self._get_config()
         origin = self.resolve_notify_target(cfg)
         if origin is None:
             return False, "No home channel found (check TELEGRAM_HOME_CHANNEL in .env or notify_platform/notify_chat_id)."
+        target_label = f"{origin.get('platform')}:{_mask_id(str(origin.get('chat_id') or ''))}"
+        if (
+            str(origin.get("platform") or "").lower() == "telegram"
+            and cfg.background_radar.telegram_inline_buttons
+            and self._telegram_test_card_sender is not None
+        ):
+            try:
+                if self._telegram_test_card_sender(str(origin.get("chat_id") or "")):
+                    return True, (
+                        f"Interactive Telegram test card sent to `{target_label}` (0 tokens) — "
+                        "tap `✓ Got it` to verify one-tap inline buttons."
+                    )
+            except Exception:
+                pass
         if self._inject_origin_provider is None:
             return False, "No active gateway injector available (only works inside the running gateway)."
         brief = (
@@ -439,7 +468,6 @@ class BackgroundRadar:
             "genuinely new comes up.\" Do NOT run any tools."
         )
         ok = bool(self._inject_origin_provider(brief, origin))
-        target_label = f"{origin.get('platform')}:{_mask_id(str(origin.get('chat_id') or ''))}"
         if ok:
             return True, f"Test notification handed off to `{target_label}`."
         return False, (
@@ -658,26 +686,39 @@ class BackgroundRadar:
         # Note: in `both` mode, `record_radar_push` sets `notified_at` (for Telegram) while
         # intentionally leaving `desktop_shown_at` NULL so the on-chat Desktop nudge ALSO
         # surfaces the finding once inside the Hermes Desktop app.
-        if self._inject_origin_provider is None:
-            return 0, "no gateway injector"
-
         origin = self.resolve_notify_target(cfg)
         if origin is None:
             return 0, "no home channel configured"
 
-        ok = False
-        try:
-            ok = bool(self._inject_origin_provider(brief, origin))
-        except Exception:
+        # Fast path: 0-token native Telegram card with one-tap inline action buttons.
+        used_inline_card = False
+        if (
+            str(origin.get("platform") or "").lower() == "telegram"
+            and radar_cfg.telegram_inline_buttons
+            and self._telegram_card_sender is not None
+        ):
+            try:
+                used_inline_card = bool(self._telegram_card_sender(str(origin.get("chat_id") or ""), pending))
+            except Exception:
+                used_inline_card = False
+
+        if not used_inline_card:
+            if self._inject_origin_provider is None:
+                return 0, "no gateway injector"
             ok = False
-        if not ok:
-            return 0, "gateway injection refused (check allow_gateway_injection: true)"
+            try:
+                ok = bool(self._inject_origin_provider(brief, origin))
+            except Exception:
+                ok = False
+            if not ok:
+                return 0, "gateway injection refused (check allow_gateway_injection: true)"
 
         target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
         self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
+        via_suffix = " (inline buttons)" if used_inline_card else ""
         if channel == "both":
-            return len(ids), f"pushed to {origin.get('platform')} + queued for next desktop chat"
-        return len(ids), f"pushed to {origin.get('platform')}"
+            return len(ids), f"pushed to {origin.get('platform')}{via_suffix} + queued for next desktop chat"
+        return len(ids), f"pushed to {origin.get('platform')}{via_suffix}"
 
     # ── Source 1: cron_health (deterministic, 0 tokens) ───────────────────
 
