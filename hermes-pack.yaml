@@ -8,4 +8,4 @@ description: >-
   (starts safely in shadow mode with clean teardown).
 plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
-    ref: "5ff5be1b77585f0becfa244ae757617899023340"
+    ref: "bed8137f8b28835242ba9acc8824b92521f3a203"
