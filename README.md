@@ -61,8 +61,22 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
   - **Web Dashboard (`hermes dashboard`):** Adds a native **Lookout** sidebar tab (`/lookout`) with live mode switcher, summary metrics, 1-click Inbox triage (**Accept**, **2h**, **Evening**, **Tomorrow**, **Done**, **Decline**), Remembered Declines cleanup, live Controls (Quiet Hours, Auto-TTL, Adaptive Silence, Telegram Buttons, Channel & Daily Cap), and Mail & Calendar rules (VIP/Ignore editors, 1-click opt-in Stage 2 AI Header Triage toggle & per-scan cap, read-only Google Calendar Discovery, and read-only VIP Contact Warmup).
   - **Native Desktop App (`hermes desktop`):** Ships as a unified package (`desktop/plugin.js` via `@hermes/plugin-sdk`) adding a **Lookout** sidebar route, a compact status-bar counter chip (`Lookout · N`), and a `⌘K` Command Palette shortcut (*"Open Hermes Lookout"*) backed by the exact same isolated `/api/plugins/hermes-lookout/` routes.
 - **One-Tap Telegram Inline Action Buttons (`/lookout notify buttons on|off`, default `on`):**
-  - When delivering to Telegram, sends a crisp **0-token** HTML card with direct action buttons underneath: **`💬 Handle`** (hands the item to your assistant for a conversational turn), **`⏰ 2h`**, **`🌅 Tomorrow`**, **`✓ Done`**, and **`🚫 Decline`** (permanently remembers in `/lookout declines`).
-  - Uses Hermes's native scoped Telegram callback API (`pattern=r"^lookout:"`, zero interference with core buttons), enforces fail-closed owner verification, resets Adaptive Silence on tap, updates the card cleanly in place (even after a gateway restart), and falls back automatically to standard text briefs on non-Telegram platforms or when disabled.
+  - Sends a crisp **0-token** HTML alert card directly to Telegram with 5 inline buttons underneath, uses Hermes's native scoped callback API (`pattern=r"^lookout:"`, zero interference with core buttons), enforces fail-closed owner verification, resets Adaptive Silence on tap, updates the card cleanly in place (even after a gateway restart), and falls back automatically to standard text briefs on non-Telegram platforms or when disabled.
+
+#### Telegram Inline Buttons Explained
+
+| Button | Token Cost | What It Does |
+| --- | --- | --- |
+| **`💬 Handle`** | 1 chat turn | Hands the finding to your assistant in chat. The assistant summarizes the item and asks how you want to act — e.g. **create a calendar event**, read the full email, create a task/reminder, or draft a reply. **Never executes any write/send/cron tool until you confirm.** |
+| **`⏰ 2h`** | 0 tokens | Snoozes this alert silently and brings it back automatically in **2 hours**. |
+| **`🌅 Tomorrow`** | 0 tokens | Snoozes this alert until **tomorrow at 08:00 local time**. |
+| **`✓ Done`** | 0 tokens | Marks only this single item as `dismissed` without blocking future similar alerts. |
+| **`🚫 Decline`** | 0 tokens | Closes the item **and remembers the topic** for 30 days in `/lookout declines` so Lookout suppresses similar alerts automatically (reversible anytime via `/lookout declines forget <id>`). |
+
+**Example — turning an email alert into a Calendar appointment:**
+1. An alert card arrives in Telegram (e.g., *`AI Triage Mail: Can you take care of the garden?`* or *`Important Mail: Dentist appointment Thursday`*).
+2. Tap **`💬 Handle`** — your assistant replies immediately with the item's context and asks what you want to do.
+3. Reply naturally, e.g. *"Put that on my calendar for Saturday at 10:00"* (or *"Read the full email for the exact time and add it to my calendar"*). Your assistant then uses your regular Calendar tool after your confirmation. *(You can also reply directly in chat without tapping a button — `💬 Handle` just passes the exact context with one tap.)*
 - **Messaging Push (`auto` / `telegram` / `both`):** Sends concise cards/briefs to your configured Home Channel (e.g. `TELEGRAM_HOME_CHANNEL`) outside quiet hours, bounded by a configurable daily push cap (`/lookout notify limit <0..100>`, default `5/day`, `0` = unlimited). Requires `allow_gateway_injection: true` under `plugins.entries.hermes-lookout` in `config.yaml` for conversational fallback & `💬 Handle` turns.
 - **Interactive Desktop / Mobile App Nudge (`desktop` / `both`):** Surfaces unseen open findings once as an interactive in-chat `pre_llm_call` context note during your next chat turn so the hint lives in real chat history and you can reply directly.
 - **5-Minute Deferred & Snooze Flusher (0 tokens):** Findings parked during quiet hours or snoozed with `/lookout inbox snooze <id> <30m|2h|1d|evening|tomorrow|HH:MM>` are automatically flushed within minutes once quiet hours or the snooze deadline end.
@@ -144,6 +158,17 @@ hermes lookout scan
 hermes lookout quiet 23:00-07:00
 hermes lookout mode suggest
 ```
+
+---
+
+## Security & Data Disclosure
+
+| Surface | Scope & Guarantees |
+| --- | --- |
+| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout` (plus `hermes-lookout-comms` rules via Dashboard UI) inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, or `google_token.json`. |
+| **Local files read (read-only)** | `cron/jobs.json`, `state.db` (`?mode=ro`), optional Markdown task vaults, optional sibling profile `ledger.db` (`?mode=ro`), and optional `hermes-lookout-comms/comms.db` (`?mode=ro`). |
+| **External network calls** | None during core scanning/gating. Optional Telegram inline cards use your already-configured Hermes Telegram adapter; optional Dashboard Google Calendar discovery performs strictly HTTP `GET` to `googleapis.com/calendar/v3` (refreshing OAuth tokens purely in RAM). |
+| **Safe default** | Starts in `shadow` mode (0 user-facing messages, 0 background LLM tokens). Cleanly removable via `hermes lookout teardown --purge`. |
 
 ---
 
