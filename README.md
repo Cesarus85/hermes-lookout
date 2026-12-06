@@ -31,7 +31,7 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 
 ---
 
-## Features Explained (`v0.8.0`)
+## Features Explained (`v0.9.0`)
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:
@@ -57,6 +57,9 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
 - **Priority Tiers & Adaptive Silence (`/lookout notify adaptive on|off`):**
   - Deterministic 0-token priority classification (`high`: VIP mail, Mail↔Calendar clash, failed/stalled cron; `normal`: actionable mail, upcoming event, overdue task; `low`: chat follow-up cue).
   - If previous pushes go unanswered, non-high pushes automatically back off (`30m → 2h → 4h`) until you reply in chat — keeping Lookout calm when you're busy, while `high` priority alerts still come through promptly.
+- **Hermes Web Dashboard & Native Desktop Triage Panel (`dashboard/` + `desktop/plugin.js`, zero build step):**
+  - **Web Dashboard (`hermes dashboard`):** Adds a native **Lookout** sidebar tab (`/lookout`) with live mode switcher, summary metrics, 1-click Inbox triage (**Accept**, **2h**, **Evening**, **Tomorrow**, **Done**, **Decline**), Remembered Declines cleanup, live Controls (Quiet Hours, Auto-TTL, Adaptive Silence, Telegram Buttons, Channel & Daily Cap), and Mail & Calendar rules (VIP/Ignore editors, read-only Google Calendar Discovery, and read-only VIP Contact Warmup).
+  - **Native Desktop App (`hermes desktop`):** Ships as a unified package (`desktop/plugin.js` via `@hermes/plugin-sdk`) adding a **Lookout** sidebar route, a compact status-bar counter chip (`Lookout · N`), and a `⌘K` Command Palette shortcut (*"Open Hermes Lookout"*) backed by the exact same isolated `/api/plugins/hermes-lookout/` routes.
 - **One-Tap Telegram Inline Action Buttons (`/lookout notify buttons on|off`, default `on`):**
   - When delivering to Telegram, sends a crisp **0-token** HTML card with direct action buttons underneath: **`💬 Handle`** (hands the item to your assistant for a conversational turn), **`⏰ 2h`**, **`🌅 Tomorrow`**, **`✓ Done`**, and **`🚫 Decline`** (permanently remembers in `/lookout declines`).
   - Uses Hermes's native scoped Telegram callback API (`pattern=r"^lookout:"`, zero interference with core buttons), enforces fail-closed owner verification, resets Adaptive Silence on tap, updates the card cleanly in place (even after a gateway restart), and falls back automatically to standard text briefs on non-Telegram platforms or when disabled.

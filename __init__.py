@@ -27,7 +27,7 @@ from .tools import (
     build_lookout_inbox_handler,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 
 def _start_deferred_push_flusher(

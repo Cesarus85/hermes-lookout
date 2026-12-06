@@ -1,14 +1,15 @@
 manifest_version: 2
 name: hermes-lookout
-version: "0.8.0"
+version: "0.9.0"
 label: "Hermes Lookout"
 description: >-
   Zero-residue, 0-token proactivity guard, anti-noise cron delivery gate, and
   read-only background radar for Hermes Agent. Adds conversational scheduling
   guidance, duplicate/decline memory, local-model phantom-schedule detection,
-  adaptive silence backoff, one-tap Telegram inline action buttons, self-cleaning
-  inbox (TTL + auto-resolve), and natural-language inbox management without ever
-  touching SOUL.md, MEMORY.md, cron/jobs.json, or foreign config keys.
+  adaptive silence backoff, one-tap Telegram inline action buttons, native
+  Hermes Web Dashboard & Desktop triage panels, self-cleaning inbox (TTL +
+  auto-resolve), and natural-language inbox management without ever touching
+  SOUL.md, MEMORY.md, cron/jobs.json, or foreign config keys.
 author: "Stefan Maier (Cesarus85)"
 license: MIT
 requires_hermes: ">=0.23.0"
