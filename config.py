@@ -131,6 +131,9 @@ class BackgroundRadarConfig:
     notify_via_gateway: bool = False
     notify_channel: str = "auto"      # auto | telegram | desktop | both
     desktop_nudge_on_chat: bool = True
+    overnight_catchup: bool = True    # One-shot cross-device note for silent finished background/held runs
+    low_yield_min_runs: int = 10      # Min 7d runs before cron_health flags a high-noise/low-yield agent job
+    low_yield_max_novel_ratio: float = 0.15  # Flag if <= 15% of 7d runs produced novel deliveries
     adaptive_silence: bool = True     # Back off non-high pushes when prior pushes go unanswered
     telegram_inline_buttons: bool = True  # Send 0-token Telegram cards with one-tap action buttons
     max_pushes_per_day: int = 5
@@ -268,6 +271,9 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         notify_via_gateway=_as_bool(br.get("notify_via_gateway"), False),
         notify_channel=notify_channel,
         desktop_nudge_on_chat=_as_bool(br.get("desktop_nudge_on_chat"), True),
+        overnight_catchup=_as_bool(br.get("overnight_catchup"), True),
+        low_yield_min_runs=_as_int(br.get("low_yield_min_runs"), 10, minimum=0, maximum=500),
+        low_yield_max_novel_ratio=_as_float(br.get("low_yield_max_novel_ratio"), 0.15, minimum=0.0, maximum=0.5),
         adaptive_silence=_as_bool(br.get("adaptive_silence"), True),
         telegram_inline_buttons=_as_bool(br.get("telegram_inline_buttons"), True),
         max_pushes_per_day=_as_int(br.get("max_pushes_per_day"), 5, minimum=0, maximum=100),

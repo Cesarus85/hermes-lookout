@@ -3,7 +3,7 @@
   "label": "Lookout",
   "description": "Zero-token proactive inbox triage, quiet hours, adaptive silence, Telegram one-tap buttons, and read-only Mail & Calendar rules.",
   "icon": "Eye",
-  "version": "0.9.0",
+  "version": "1.1.0",
   "tab": {
     "path": "/lookout",
     "position": "after:analytics"

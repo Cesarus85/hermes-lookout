@@ -19,6 +19,8 @@ import time
 from typing import Any, Iterable, Optional, Sequence
 
 from .normalize import (
+    date_markers_conflict,
+    extract_canonical_date_markers,
     extract_entity_anchors,
     meaningful_tokens,
     normalize_text,
@@ -622,6 +624,109 @@ class ProactiveStore:
                 conn.execute("ROLLBACK")
                 raise
 
+    def record_delivery_suppression(
+        self,
+        *,
+        target_key: str,
+        job_id: str,
+        job_name: str,
+        state: str,
+        reason: str,
+        now_ts: Optional[int] = None,
+    ) -> None:
+        """Record a non-delivered cron outcome (e.g. ``muted``/``repeat`` or ``silent``/``self_silent``)."""
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO deliveries
+                        (target_key, job_id, job_name, state, reason, body, created_at, sent_at)
+                    VALUES (?, ?, ?, ?, ?, '', ?, NULL)
+                    """,
+                    (target_key[:120], job_id[:120], job_name[:120], state[:24], reason[:32], now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def cron_efficiency_stats(self, *, since_ts: int) -> dict[str, Any]:
+        """Aggregate per-job and overall Delivery Gate efficiency metrics since *since_ts*."""
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT job_id, job_name, state, reason, COUNT(*) AS c
+                FROM deliveries
+                WHERE created_at >= ?
+                GROUP BY job_id, job_name, state, reason
+                """,
+                (int(since_ts),),
+            ).fetchall()
+
+        by_job: dict[str, dict[str, Any]] = {}
+        totals = {
+            "novel_delivered": 0,
+            "repeat_muted": 0,
+            "self_silent": 0,
+            "held_or_flushed": 0,
+            "saved_interruptions": 0,
+        }
+        for r in rows:
+            jid = str(r["job_id"] or "")
+            jname = str(r["job_name"] or jid)
+            st = str(r["state"] or "")
+            rsn = str(r["reason"] or "")
+            cnt = int(r["c"] or 0)
+            entry = by_job.setdefault(
+                jid,
+                {
+                    "job_id": jid,
+                    "job_name": jname,
+                    "novel_delivered": 0,
+                    "repeat_muted": 0,
+                    "self_silent": 0,
+                    "held_or_flushed": 0,
+                    "total_runs": 0,
+                },
+            )
+            entry["job_name"] = jname or entry["job_name"]
+            if st == "sent" and rsn == "ok":
+                entry["novel_delivered"] += cnt
+                totals["novel_delivered"] += cnt
+            elif st == "muted" and rsn == "repeat":
+                entry["repeat_muted"] += cnt
+                totals["repeat_muted"] += cnt
+            elif st == "silent" and rsn == "self_silent":
+                entry["self_silent"] += cnt
+                totals["self_silent"] += cnt
+            elif st in {"held", "expired"} or rsn == "digest_flushed":
+                entry["held_or_flushed"] += cnt
+                totals["held_or_flushed"] += cnt
+            entry["total_runs"] += cnt
+
+        totals["saved_interruptions"] = totals["repeat_muted"] + totals["held_or_flushed"]
+        return {"totals": totals, "by_job": by_job}
+
+    def list_held_deliveries_since(self, since_ts: int, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Return currently held cron deliveries created after *since_ts*."""
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT id, target_key, job_id, job_name, reason, body, created_at
+                FROM deliveries
+                WHERE state = 'held' AND created_at > ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (int(since_ts), max(1, min(limit, 20))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     # ── Audit & Shadow log ────────────────────────────────────────────────
 
     def record_created_job(
@@ -783,8 +888,8 @@ class ProactiveStore:
         are never falsely collapsed as duplicates.
         """
         cand_core = _strip_proposal_prefix(title)
-        structured_src = (source or "").strip().lower() in {"mail", "calendar", "mail_calendar"}
-        cand_dates = _extract_datetime_markers(cand_core) if structured_src else frozenset()
+        structured_src = (source or "").strip().lower() in {"mail", "calendar", "mail_calendar", "source_health"}
+        cand_dates = extract_canonical_date_markers(cand_core) if structured_src else (frozenset(), frozenset())
         cand_text = cand_core if structured_src else f"{cand_core} {reason}".strip()
         with self._lock:
             conn = self._connect()
@@ -801,16 +906,16 @@ class ProactiveStore:
                 continue
             # Two mail/calendar items carrying distinct explicit dates/times (e.g.
             # "Training Extra - 29. Dez." vs "4. Jan." vs "7. Jan.") are distinct events,
-            # not duplicates of one another.
-            if structured_src and cand_dates:
-                ex_dates = _extract_datetime_markers(ex_core)
-                if ex_dates and cand_dates != ex_dates:
+            # not duplicates of one another — while "12.12." and "2026-12-12" match.
+            if structured_src and cand_dates[0]:
+                ex_dates = extract_canonical_date_markers(ex_core)
+                if date_markers_conflict(cand_dates, ex_dates):
                     continue
             if text_similarity(cand_core, ex_core) >= similarity_threshold:
                 return True
             if token_overlap_score(cand_core, ex_core) >= 0.80:
                 return True
-            if not structured_src and str(row["source"] or "").strip().lower() not in {"mail", "calendar", "mail_calendar"}:
+            if not structured_src and str(row["source"] or "").strip().lower() not in {"mail", "calendar", "mail_calendar", "source_health"}:
                 existing = f"{ex_core} {row['reason']}".strip()
                 if token_overlap_score(cand_text, existing) >= 0.75:
                     return True
@@ -972,6 +1077,87 @@ class ProactiveStore:
                 )
                 conn.execute("COMMIT")
                 return prev
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # ── Cross-device interactive watermark & catch-up tracking (v1.1) ─────
+
+    def record_interactive_turn(self, *, now_ts: Optional[int] = None) -> Optional[int]:
+        """Advance ``last_interactive_ts`` to *now_ts* and return the previous timestamp (or None)."""
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT value FROM radar_state WHERE key = 'last_interactive_ts'"
+                ).fetchone()
+                prev = int(row["value"]) if (row and str(row["value"]).isdigit()) else None
+                conn.execute(
+                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('last_interactive_ts', ?, ?)",
+                    (str(now), now),
+                )
+                conn.execute("COMMIT")
+                return prev
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_catchup_seen_runs(self) -> dict[str, int]:
+        """Return ``{job_id: last_seen_run_ts}`` already surfaced in overnight catch-up."""
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT value FROM radar_state WHERE key = 'catchup_seen_runs'"
+            ).fetchone()
+            if row is None:
+                return {}
+            try:
+                parsed = json.loads(str(row["value"]))
+            except (ValueError, TypeError):
+                return {}
+            if not isinstance(parsed, dict):
+                return {}
+            out: dict[str, int] = {}
+            for k, v in parsed.items():
+                try:
+                    out[str(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+            return out
+
+    def mark_catchup_runs_seen(self, updates: dict[str, int], *, now_ts: Optional[int] = None) -> None:
+        if not updates:
+            return
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT value FROM radar_state WHERE key = 'catchup_seen_runs'"
+                ).fetchone()
+                cur: dict[str, int] = {}
+                if row is not None:
+                    try:
+                        parsed = json.loads(str(row["value"]))
+                        if isinstance(parsed, dict):
+                            cur = {str(k): int(v) for k, v in parsed.items() if str(k)}
+                    except (ValueError, TypeError):
+                        cur = {}
+                for k, v in updates.items():
+                    key = str(k).strip()
+                    if key:
+                        cur[key] = max(cur.get(key, 0), int(v))
+                # Keep newest 100 entries so radar_state stays bounded forever
+                if len(cur) > 100:
+                    cur = dict(sorted(cur.items(), key=lambda kv: kv[1], reverse=True)[:100])
+                conn.execute(
+                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('catchup_seen_runs', ?, ?)",
+                    (json.dumps(cur, ensure_ascii=False), now),
+                )
+                conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1203,16 +1389,18 @@ class ProactiveStore:
                     "SELECT kind, COUNT(*) AS c FROM shadow_events GROUP BY kind"
                 ).fetchall()
             }
-            return {
-                "active_declines": active_declines,
-                "open_proposals": open_proposals,
-                "held_deliveries": held_now,
-                "expired_deliveries": expired_total,
-                "sent_today_by_target": sent_by_target,
-                "active_repeat_streaks": active_streaks,
-                "tracked_created_jobs": created_jobs,
-                "shadow_events_by_kind": shadow_counts,
-            }
+        eff_7d = self.cron_efficiency_stats(since_ts=now - 7 * 86400)["totals"]
+        return {
+            "active_declines": active_declines,
+            "open_proposals": open_proposals,
+            "held_deliveries": held_now,
+            "expired_deliveries": expired_total,
+            "sent_today_by_target": sent_by_target,
+            "active_repeat_streaks": active_streaks,
+            "tracked_created_jobs": created_jobs,
+            "shadow_events_by_kind": shadow_counts,
+            "delivery_stats_7d": eff_7d,
+        }
 
 
 def local_day_start_timestamp(now: Optional[datetime] = None) -> int:
@@ -1245,6 +1433,8 @@ _PROPOSAL_PREFIXES = (
     "possible schedule conflict:",
     "overdue cron job:",
     "failed cron job:",
+    "low-yield cron job:",
+    "source degraded:",
     # Legacy German prefixes (kept for smooth dedup with existing records)
     "vip-mail:",
     "vip-mail ",
@@ -1266,27 +1456,10 @@ _PROPOSAL_PREFIXES = (
 )
 
 
-_DATETIME_MARKER_RE = re.compile(
-    r"\b(?:"
-    r"\d{4}-\d{2}-\d{2}"
-    r"|\d{1,2}\.\d{1,2}\.(?:\d{2,4})?"
-    r"|\d{1,2}\.\s*(?:jan|feb|mär|mar|apr|mai|may|jun|jul|aug|sep|okt|oct|nov|dez|dec)[a-zäöü]*\.?"
-    r"|\d{1,2}:\d{2}"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
 def _extract_datetime_markers(text: str) -> frozenset[str]:
     """Extract normalized date/time tokens from a title so distinct dated events stay separate."""
-    if not text:
-        return frozenset()
-    out: set[str] = set()
-    for m in _DATETIME_MARKER_RE.finditer(text):
-        tok = re.sub(r"\s+", " ", m.group(0).strip().lower()).rstrip(".")
-        if tok:
-            out.add(tok)
-    return frozenset(out)
+    markers, _years = extract_canonical_date_markers(text)
+    return markers
 
 
 def _strip_proposal_prefix(title: str) -> str:

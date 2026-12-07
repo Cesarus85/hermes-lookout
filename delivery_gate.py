@@ -70,12 +70,24 @@ class DeliveryGate:
 
         if not response_text or not response_text.strip():
             return None
-        if is_silent_response(response_text):
-            return None
 
         job_id = str(getattr(execution, "job_id", "") or "")
         job_name = str(getattr(execution, "job_name", "") or job_id or "cron-job")
         if not job_id:
+            return None
+
+        if is_silent_response(response_text):
+            if not cfg.is_shadow:
+                target_key = self._resolve_target_key(job_id=job_id, fallback_platform=platform)
+                if not (cfg.delivery_gate.bypass_oneshots and self._is_oneshot_job(job_id)):
+                    self._store.record_delivery_suppression(
+                        target_key=target_key,
+                        job_id=job_id,
+                        job_name=job_name,
+                        state="silent",
+                        reason="self_silent",
+                        now_ts=int(self._now_provider().timestamp()),
+                    )
             return None
 
         # Hard fail-open bypasses: never suppress failures or turns with observed tool errors.
@@ -119,6 +131,14 @@ class DeliveryGate:
                     now_ts=now_ts,
                 )
                 if streak > gate_cfg.repeat_threshold:
+                    self._store.record_delivery_suppression(
+                        target_key=target_key,
+                        job_id=job_id,
+                        job_name=job_name,
+                        state="muted",
+                        reason="repeat",
+                        now_ts=now_ts,
+                    )
                     return "[SILENT]"
                 if should_notify:
                     output = (

@@ -230,6 +230,17 @@ def _open_ledger_rw(home: Path) -> sqlite3.Connection:
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_key TEXT NOT NULL,
+            job_id TEXT NOT NULL,
+            job_name TEXT NOT NULL,
+            state TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            sent_at INTEGER
+        );
         CREATE TABLE IF NOT EXISTS radar_pushes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             target_key TEXT NOT NULL,
@@ -285,6 +296,42 @@ def _count_comms_triage_cache_ro(home: Path) -> int:
         return int(row[0]) if row else 0
     except Exception:
         return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _read_comms_source_health_ro(home: Path) -> list[dict[str, Any]]:
+    db_file = home / "plugin-data" / "hermes-lookout-comms" / "comms.db"
+    if not db_file.is_file():
+        return []
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT source_name, consecutive_failures, last_error, last_ok_at, alert_fingerprint
+            FROM source_health
+            ORDER BY source_name ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "source": str(r["source_name"]),
+                "consecutive_failures": int(r["consecutive_failures"] or 0),
+                "degraded": int(r["consecutive_failures"] or 0) > 0,
+                "alerted": bool(str(r["alert_fingerprint"] or "").strip()),
+                "last_error": str(r["last_error"] or ""),
+                "last_ok_at": _fmt_ts(r["last_ok_at"]),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
     finally:
         if conn is not None:
             try:
@@ -398,6 +445,35 @@ class LookoutDashboardService:
                 "SELECT value FROM radar_state WHERE key = 'unanswered_pushes'"
             ).fetchone()
             unanswered = int(unanswered_row["value"]) if unanswered_row and str(unanswered_row["value"]).isdigit() else 0
+            deliv_rows = conn.execute(
+                """
+                SELECT state, reason, COUNT(*) AS c
+                FROM deliveries
+                WHERE created_at >= ?
+                GROUP BY state, reason
+                """,
+                (now_ts - 7 * 86400,),
+            ).fetchall()
+            deliv_7d = {
+                "novel_delivered": 0,
+                "repeat_muted": 0,
+                "self_silent": 0,
+                "held_or_flushed": 0,
+                "saved_interruptions": 0,
+            }
+            for dr in deliv_rows:
+                st = str(dr["state"] or "")
+                rsn = str(dr["reason"] or "")
+                cnt = int(dr["c"] or 0)
+                if st == "sent" and rsn == "ok":
+                    deliv_7d["novel_delivered"] += cnt
+                elif st == "muted" and rsn == "repeat":
+                    deliv_7d["repeat_muted"] += cnt
+                elif st == "silent" and rsn == "self_silent":
+                    deliv_7d["self_silent"] += cnt
+                elif st in {"held", "expired"} or rsn == "digest_flushed":
+                    deliv_7d["held_or_flushed"] += cnt
+            deliv_7d["saved_interruptions"] = deliv_7d["repeat_muted"] + deliv_7d["held_or_flushed"]
         finally:
             conn.close()
 
@@ -452,12 +528,14 @@ class LookoutDashboardService:
                 "unanswered_pushes": unanswered,
                 "telegram_inline_buttons": bool(br.get("telegram_inline_buttons", True)),
                 "desktop_nudge_on_chat": bool(br.get("desktop_nudge_on_chat", True)),
+                "overnight_catchup": bool(br.get("overnight_catchup", True)),
                 "scan_api_sessions": bool(br.get("scan_api_sessions", False)),
                 "quiet_hours": quiet_raw or "off",
                 "proposal_expire_days": ttl_days,
                 "allow_gateway_injection": bool(l_entry.get("allow_gateway_injection", False)),
                 "sources": list(br.get("sources") or ["cron_health", "recent_sessions", "markdown_tasks"]),
                 "aggregate_profiles": list(br.get("aggregate_profiles") or []),
+                "delivery_stats_7d": deliv_7d,
             },
             "counts": {
                 "open": len(open_active),
@@ -490,6 +568,7 @@ class LookoutDashboardService:
                 "calendar_ids": cal_ids,
                 "lookahead_hours": int(c_cal.get("lookahead_hours", 48)),
                 "recorded_findings": _count_comms_findings_ro(home),
+                "source_health": _read_comms_source_health_ro(home),
                 "has_google_oauth": comms_installed,
             },
         }
@@ -645,6 +724,8 @@ class LookoutDashboardService:
                 br["telegram_inline_buttons"] = bool(updates["telegram_inline_buttons"])
             if "desktop_nudge_on_chat" in updates:
                 br["desktop_nudge_on_chat"] = bool(updates["desktop_nudge_on_chat"])
+            if "overnight_catchup" in updates:
+                br["overnight_catchup"] = bool(updates["overnight_catchup"])
             if "scan_api_sessions" in updates:
                 br["scan_api_sessions"] = bool(updates["scan_api_sessions"])
             if "notify_channel" in updates:

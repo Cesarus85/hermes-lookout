@@ -246,13 +246,22 @@
           { className: "hl-stat-card" },
           h("div", { className: "hl-stat-label" }, "Quiet & Silence"),
           h("div", { className: "hl-stat-value" }, lo.quiet_hours || "off"),
-          h("div", { className: "hl-stat-sub" }, "Adaptive: " + (lo.adaptive_silence ? "on" : "off") + " (unanswered: " + (lo.unanswered_pushes || 0) + ")")
+          h("div", { className: "hl-stat-sub" }, "Adaptive: " + (lo.adaptive_silence ? "on" : "off") + " (" + (lo.unanswered_pushes || 0) + ") · Saved 7d: " + ((lo.delivery_stats_7d && lo.delivery_stats_7d.saved_interruptions) || 0))
         ),
         h(
           "div",
           { className: "hl-stat-card" },
           h("div", { className: "hl-stat-label" }, "Mail & Calendar"),
-          h("div", { className: "hl-stat-value" }, comms.installed ? String(comms.mode || "shadow") : "not installed"),
+          h(
+            "div",
+            { className: "hl-stat-value" },
+            comms.installed
+              ? (function () {
+                  var deg = (comms.source_health || []).filter(function (x) { return x && x.degraded; });
+                  return deg.length > 0 ? String(comms.mode || "shadow") + " · " + deg.length + " degraded" : String(comms.mode || "shadow");
+                })()
+              : "not installed"
+          ),
           h(
             "div",
             { className: "hl-stat-sub" },
@@ -416,6 +425,12 @@
             { className: "hl-form-row" },
             h("span", null, "Interactive Desktop Chat Nudge"),
             h("button", { type: "button", className: "hl-btn" + (lo.desktop_nudge_on_chat ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ desktop_nudge_on_chat: !lo.desktop_nudge_on_chat }); } }, lo.desktop_nudge_on_chat ? "ON" : "OFF")
+          ),
+          h(
+            "div",
+            { className: "hl-form-row" },
+            h("span", null, "Overnight Background Catch-up"),
+            h("button", { type: "button", className: "hl-btn" + (lo.overnight_catchup !== false ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ overnight_catchup: lo.overnight_catchup === false }); } }, lo.overnight_catchup !== false ? "ON" : "OFF")
           )
         ),
         h(

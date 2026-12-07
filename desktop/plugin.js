@@ -280,7 +280,7 @@ function createLookoutComponents(ctx) {
                 jsx('div', { className: 'text-base font-semibold', children: lo.quiet_hours || 'off' }),
                 jsx('div', {
                   className: 'text-[11px] text-(--ui-text-tertiary)',
-                  children: `Adaptive ${lo.adaptive_silence ? 'on' : 'off'} (${lo.unanswered_pushes || 0} unanswered)`,
+                  children: `Adaptive ${lo.adaptive_silence ? 'on' : 'off'} (${lo.unanswered_pushes || 0}) · Saved 7d: ${(lo.delivery_stats_7d && lo.delivery_stats_7d.saved_interruptions) || 0}`,
                 }),
               ],
             }),
@@ -290,7 +290,12 @@ function createLookoutComponents(ctx) {
                 jsx('div', { className: 'text-[11px] uppercase text-(--ui-text-tertiary)', children: 'Mail & Calendar' }),
                 jsx('div', {
                   className: 'text-base font-semibold',
-                  children: comms.installed ? comms.mode || 'shadow' : 'not installed',
+                  children: comms.installed
+                    ? (() => {
+                        const deg = (comms.source_health || []).filter((h) => h.degraded)
+                        return deg.length > 0 ? `${comms.mode || 'shadow'} · ${deg.length} degraded` : comms.mode || 'shadow'
+                      })()
+                    : 'not installed',
                 }),
                 jsx('div', {
                   className: 'text-[11px] text-(--ui-text-tertiary)',
@@ -444,6 +449,7 @@ function createLookoutComponents(ctx) {
                     ['Telegram Inline Buttons', 'telegram_inline_buttons', lo.telegram_inline_buttons],
                     ['Adaptive Silence', 'adaptive_silence', lo.adaptive_silence],
                     ['Desktop Chat Nudge', 'desktop_nudge_on_chat', lo.desktop_nudge_on_chat],
+                    ['Overnight Catch-up', 'overnight_catchup', lo.overnight_catchup !== false],
                   ].map(([label, key, val]) =>
                     jsxs(
                       'div',

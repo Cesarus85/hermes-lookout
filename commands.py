@@ -90,6 +90,7 @@ class ProactiveController:
         set_quiet_hours: Optional[Callable[[str], None]] = None,
         set_proposal_expire_days: Optional[Callable[[int], None]] = None,
         set_desktop_nudge: Optional[Callable[[bool], None]] = None,
+        set_overnight_catchup: Optional[Callable[[bool], None]] = None,
         set_car_scan: Optional[Callable[[bool], None]] = None,
         set_aggregate_profiles: Optional[Callable[[list[str]], None]] = None,
         gateway_injection_allowed: Optional[Callable[[], bool]] = None,
@@ -112,6 +113,7 @@ class ProactiveController:
         self._set_quiet_hours = set_quiet_hours
         self._set_proposal_expire_days = set_proposal_expire_days
         self._set_desktop_nudge = set_desktop_nudge
+        self._set_overnight_catchup = set_overnight_catchup
         self._set_car_scan = set_car_scan
         self._set_aggregate_profiles = set_aggregate_profiles
         self._gateway_injection_allowed = gateway_injection_allowed or (lambda: False)
@@ -421,6 +423,14 @@ class ProactiveController:
             enabled = args[1].lower() == "on"
             self._set_desktop_nudge(enabled)
             return f"Interactive Desktop/App nudge for open radar findings is now **`{'on' if enabled else 'off'}`**."
+        if sub == "catchup":
+            if len(args) < 2 or args[1].lower() not in {"on", "off"}:
+                return f"Cross-device overnight/silent background catch-up: `{'on' if cfg.overnight_catchup else 'off'}` (usage: `/lookout notify catchup on|off`)."
+            if self._set_overnight_catchup is None:
+                return "Overnight catch-up setting is not configured."
+            enabled = args[1].lower() == "on"
+            self._set_overnight_catchup(enabled)
+            return f"Cross-device overnight/silent background catch-up is now **`{'on' if enabled else 'off'}`**."
         if sub not in {"on", "off"}:
             target = self._radar.resolve_notify_target() if self._radar else None
             target_str = f"{target['platform']}" if target else "not detected"
@@ -433,9 +443,10 @@ class ProactiveController:
                 f"(channel: `{cfg.notify_channel}`, home channel: `{target_str}`, "
                 f"telegram buttons: `{'on' if cfg.telegram_inline_buttons else 'off'}` [{btn_live}], "
                 f"desktop nudge: `{'on' if cfg.desktop_nudge_on_chat else 'off'}`, "
+                f"catch-up: `{'on' if cfg.overnight_catchup else 'off'}`, "
                 f"adaptive silence: `{'on' if cfg.adaptive_silence else 'off'}` [unanswered={unanswered}], "
                 f"limit: `{limit_label}`, gateway permission: `{perm}`).\n"
-                "Usage: `/lookout notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off> | adaptive <on|off> | buttons <on|off>`"
+                "Usage: `/lookout notify on | off | test | channel <auto|telegram|desktop|both> | limit <0..100> | desktop <on|off> | catchup <on|off> | adaptive <on|off> | buttons <on|off>`"
             )
         if self._set_notify_enabled is None:
             return "Notify toggle is not configured in this runtime."
@@ -598,6 +609,10 @@ class ProactiveController:
             else ""
         )
         ttl_label = "off" if cfg.background_radar.proposal_expire_days <= 0 else f"{cfg.background_radar.proposal_expire_days}d"
+        eff7 = stats.get("delivery_stats_7d") or {}
+        saved_7d = int(eff7.get("saved_interruptions", 0))
+        rep_7d = int(eff7.get("repeat_muted", 0))
+        held_7d = int(eff7.get("held_or_flushed", 0))
         return "\n".join([
             f"**hermes-lookout** (profile `{self._profile_name_provider()}`)",
             f"- Mode: `{cfg.mode}`",
@@ -612,10 +627,11 @@ class ProactiveController:
             f"adaptive={'on' if cfg.background_radar.adaptive_silence else 'off'}, "
             f"buttons={'on' if cfg.background_radar.telegram_inline_buttons else 'off'}, "
             f"push={'on' if cfg.background_radar.notify_via_gateway else 'off'}/{cfg.background_radar.notify_channel}, "
-            f"desktop_nudge={'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'})",
+            f"desktop_nudge={'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'}, "
+            f"catchup={'on' if cfg.background_radar.overnight_catchup else 'off'})",
             f"- Open inbox items: `{stats['open_proposals']}` | Remembered declines: `{stats['active_declines']}` "
             f"| Held deliveries: `{stats['held_deliveries']}` | Repeat streaks (≥2): `{stats['active_repeat_streaks']}`",
-            f"- Audited user jobs: `{stats['tracked_created_jobs']}`",
+            f"- Saved interruptions (7d): `{saved_7d}` ({rep_7d} repeat-muted, {held_7d} quiet/cap-held) | Audited user jobs: `{stats['tracked_created_jobs']}`",
         ])
 
     def format_audit(self, *, limit: int = 15) -> str:
@@ -651,6 +667,7 @@ class ProactiveController:
             f"  telegram_inline_buttons:{' on' if cfg.background_radar.telegram_inline_buttons else ' off'} (bridge={'connected' if self._telegram_buttons_connected() else 'standby'})",
             f"  notify_via_gateway:     {'on' if cfg.background_radar.notify_via_gateway else 'off'} (channel={cfg.background_radar.notify_channel}, target={target_desc}, max={cfg.background_radar.max_pushes_per_day}/day)",
             f"  desktop_on_chat_nudge:  {'on' if cfg.background_radar.desktop_nudge_on_chat else 'off'} (active_desktop_session={'yes' if desktop_sid else 'none'})",
+            f"  overnight_catchup:      {'on' if cfg.background_radar.overnight_catchup else 'off'} (cross-device one-shot silent background awareness)",
             f"  gateway_injection:      {gw_perm}",
             f"  api_server_surface:     passive by design (zero cards/nudges on voice/API surfaces)",
             f"  no_agent_cron_coverage: awaiting upstream Step 6 hooks (#57971 / #74546); agent-backed cron runs covered",

@@ -33,7 +33,7 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 
 ---
 
-## Features Explained (`v1.0.0`)
+## Features Explained (`v1.1.0`)
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:
@@ -47,8 +47,11 @@ Protects interactive chats whenever scheduling or reminders come up:
 ### 2. Read-Only 0-Token Background Radar (`background_radar`, opt-in)
 Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-task scheduler (`ctx.register_idle_task`, zero entries added to `cron/jobs.json`):
 
-- **`cron_health`:** Flags failing cron jobs (`failure_streak >= 2`), overdue/stalled jobs (`next_run_at` missed past grace window), stalled cron scheduler heartbeats (`ticker_last_success` dead-man check), ungated agent watchers lacking a `monitor_script`, and noisy `deliver: all` broadcasts.
-- **`recent_sessions`:** Opens `state.db` with SQLite `?mode=ro` to spot open commitments you mentioned in chat without a matching job (optionally also scanning `api_server`/CarPlay voice sessions via `/lookout car on` while keeping voice surfaces completely passive).
+- **`cron_health`:** Flags failing cron jobs (`failure_streak >= 2`), overdue/stalled jobs (`next_run_at` missed past grace window), stalled cron scheduler heartbeats (`ticker_last_success` dead-man check), ungated agent watchers lacking a `monitor_script`, noisy `deliver: all` broadcasts, and **low-yield / idle-noise agent jobs** (`>= 10` runs in 7 days with `<= 15 %` novel deliveries — auto-resolving once improved or paused).
+- **`recent_sessions`:** Opens `state.db` with SQLite `?mode=ro` to spot open commitments you mentioned in chat without a matching job (stripping quoted lines `>`, forwarded email blocks, and fenced code blocks; distinguishing user-owned obligations for family/others from third-party gossip; optionally scanning `api_server`/CarPlay voice sessions via `/lookout car on` while keeping voice surfaces completely passive).
+- **Cross-Device Overnight / Silent Background Catch-up (`/lookout notify catchup on|off`, default `on`):** Injects a single one-shot awareness note into your next interactive chat (Desktop, CLI, TUI, or Telegram) when silent local cron jobs finished, cross-device jobs delivered elsewhere, or updates were held during quiet hours since your last chat — zero extra push notifications, ignoring high-frequency script pollers.
+- **International Date-Aware Deduplication:** Canonicalizes cross-format dates and times (`2026-12-12`, `12.12.`, `12/12`, `12. Dezember`, `Dec 12`, `09:30`, `9.30am`, `14 Uhr`) so matching Mail & Calendar items collapse cleanly while distinct dates or years stay separate.
+- **Saved-Interruptions Telemetry (7d):** Tracks Delivery Gate repeat-mutes and quiet/cap holds locally in SQLite and displays your 7-day saved interruptions count in `/lookout status`, Web Dashboard, and Hermes Desktop (plus read-only companion `source_health` status when `hermes-lookout-comms` is installed).
 - **`markdown_tasks`:** Reads Markdown/Obsidian task vaults read-only (with auto-discovery for `family-brain/config.json`) to surface overdue tasks, upcoming deadlines without reminders, and tight schedule clashes.
 - **`mcp_sources` *(optional)*:** Runs only explicitly allowlisted, code-enforced read-only MCP tools (blocks mutating verbs).
 - **Multi-Profile Escalation Funnel (`/lookout funnel add <profile>`):** Optionally aggregates open radar findings from sibling Hermes profiles (e.g. `work`, `ops`) strictly read-only (`?mode=ro`) into one central inbox — never writing to peer profiles.
@@ -141,7 +144,7 @@ hermes --profile <profile-name> plugins pack install https://raw.githubuserconte
 | `/lookout quiet [HH:MM-HH:MM\|off]` | View or update quiet hours live |
 | `/lookout scan` | Trigger a read-only background radar scan immediately |
 | `/lookout radar <on\|off>` | Toggle the periodic idle radar scanner |
-| `/lookout notify <on\|off\|test\|channel\|limit\|desktop\|adaptive\|buttons>` | Configure proactive Telegram/App delivery, inline buttons, adaptive silence & send an interactive test card |
+| `/lookout notify <on\|off\|test\|channel\|limit\|desktop\|catchup\|adaptive\|buttons>` | Configure proactive Telegram/App delivery, cross-device overnight catch-up, inline buttons, adaptive silence & send an interactive test card |
 | `/lookout car <on\|off>` | Toggle read-only radar scanning of API/voice sessions (surfaces stay passive) |
 | `/lookout funnel [list\|add\|remove\|clear]` | Aggregate open findings from sibling Hermes profiles read-only |
 | `/lookout declines [list\|forget <id>\|clear]` | Inspect or clear remembered declined topics |

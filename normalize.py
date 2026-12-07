@@ -112,6 +112,190 @@ _DANGLING_SCHEDULE_PATTERNS = (
 _SILENT_MARKER_RE = re.compile(r"^\s*\[?\s*SILENT\s*\]?\s*$", re.IGNORECASE)
 _FAILURE_MARKER_RE = re.compile(r"\[CRON_FAILURE\]", re.IGNORECASE)
 
+_MONTH_NAME_MAP: dict[str, int] = {
+    "jan": 1, "januar": 1, "january": 1,
+    "feb": 2, "februar": 2, "february": 2,
+    "mär": 3, "maerz": 3, "märz": 3, "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "mai": 5, "may": 5,
+    "jun": 6, "juni": 6, "june": 6,
+    "jul": 7, "juli": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "okt": 10, "oktober": 10, "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dez": 12, "dezember": 12, "dec": 12, "december": 12,
+}
+_MONTH_NAMES_ALT = "|".join(sorted(_MONTH_NAME_MAP.keys(), key=len, reverse=True))
+
+_CANON_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_CANON_DOT_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4})\b)?")
+_CANON_SLASH_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
+_CANON_DMY_WORD_RE = re.compile(
+    rf"\b(\d{{1,2}})\.?\s+({_MONTH_NAMES_ALT})\.?(?:\s+(\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_CANON_MDY_WORD_RE = re.compile(
+    rf"\b({_MONTH_NAMES_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_CANON_CLOCK_RE = re.compile(
+    r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|uhr)\b|\b(\d{1,2}):(\d{2})\b",
+    re.IGNORECASE,
+)
+
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
+_FORWARDED_HEADER_RE = re.compile(
+    r"^\s*(?:-{2,}\s*(?:forwarded\s+message|original\s+message|ursprüngliche\s+nachricht|weitergeleitete\s+nachricht)\s*-{0,}"
+    r"|begin\s+forwarded\s+message\s*:"
+    r"|forwarded\s+message\s*:"
+    r"|weitergeleitete\s+nachricht\s*:?)\s*$",
+    re.IGNORECASE,
+)
+_QUOTE_ATTRIBUTION_RE = re.compile(
+    r"^\s*(?:on\s+.{4,80}\s+wrote\s*:|am\s+.{4,80}\s+schrieb\s+.{1,60}\s*:)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _expand_year(raw_year: Optional[str]) -> Optional[str]:
+    if not raw_year:
+        return None
+    y = raw_year.strip()
+    if len(y) == 4 and y.isdigit():
+        return y
+    if len(y) == 2 and y.isdigit():
+        return f"20{y}"
+    return None
+
+
+def extract_canonical_date_markers(text: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Extract canonical date/time tokens so cross-format dates compare identically.
+
+    Returns ``(markers, explicit_years)`` where ``markers`` contains entries like
+    ``"d:12-12"`` or ``"t:09:30"`` and ``explicit_years`` contains 4-digit years
+    when explicitly written (e.g. ``{"2026"}``). This allows ``"12.12."`` to match
+    ``"2026-12-12"`` and ``"12. Dez"`` while keeping ``"2026-12-12"`` distinct from
+    ``"2027-12-12"`` and ``"29. Dez."`` distinct from ``"4. Jan."``.
+    """
+    if not text:
+        return frozenset(), frozenset()
+
+    markers: set[str] = set()
+    years: set[str] = set()
+    consumed_spans: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(not (end <= s or start >= e) for s, e in consumed_spans)
+
+    def _add_date(month: int, day: int, year_raw: Optional[str], span: tuple[int, int]) -> None:
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            markers.add(f"d:{month:02d}-{day:02d}")
+            yr = _expand_year(year_raw)
+            if yr:
+                years.add(yr)
+            consumed_spans.append(span)
+
+    for m in _CANON_ISO_DATE_RE.finditer(text):
+        _add_date(int(m.group(2)), int(m.group(3)), m.group(1), m.span())
+
+    for m in _CANON_DOT_DATE_RE.finditer(text):
+        if _overlaps(*m.span()):
+            continue
+        _add_date(int(m.group(2)), int(m.group(1)), m.group(3), m.span())
+
+    for m in _CANON_SLASH_DATE_RE.finditer(text):
+        if _overlaps(*m.span()):
+            continue
+        a, b = int(m.group(1)), int(m.group(2))
+        if b > 12 and 1 <= a <= 12 and b <= 31:
+            # Unambiguous MM/DD (e.g. 12/29)
+            _add_date(a, b, m.group(3), m.span())
+        else:
+            # European / international DD/MM default (e.g. 03/01 -> Jan 3, 29/12 -> Dec 29)
+            _add_date(b, a, m.group(3), m.span())
+
+    for m in _CANON_DMY_WORD_RE.finditer(text):
+        if _overlaps(*m.span()):
+            continue
+        month = _MONTH_NAME_MAP.get(m.group(2).lower())
+        if month:
+            _add_date(month, int(m.group(1)), m.group(3), m.span())
+
+    for m in _CANON_MDY_WORD_RE.finditer(text):
+        if _overlaps(*m.span()):
+            continue
+        month = _MONTH_NAME_MAP.get(m.group(1).lower())
+        if month:
+            _add_date(month, int(m.group(2)), m.group(3), m.span())
+
+    for m in _CANON_CLOCK_RE.finditer(text):
+        if _overlaps(*m.span()):
+            continue
+        if m.group(4) is not None:
+            hh, mm = int(m.group(4)), int(m.group(5))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                markers.add(f"t:{hh:02d}:{mm:02d}")
+        else:
+            hh = int(m.group(1))
+            mm = int(m.group(2)) if m.group(2) is not None else 0
+            mer = (m.group(3) or "").lower()
+            if mer == "am":
+                if 1 <= hh <= 12 and 0 <= mm <= 59:
+                    hh = 0 if hh == 12 else hh
+                    markers.add(f"t:{hh:02d}:{mm:02d}")
+            elif mer == "pm":
+                if 1 <= hh <= 12 and 0 <= mm <= 59:
+                    hh = hh if hh == 12 else hh + 12
+                    markers.add(f"t:{hh:02d}:{mm:02d}")
+            elif mer == "uhr":
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    markers.add(f"t:{hh:02d}:{mm:02d}")
+
+    return frozenset(markers), frozenset(years)
+
+
+def date_markers_conflict(
+    a: tuple[frozenset[str], frozenset[str]],
+    b: tuple[frozenset[str], frozenset[str]],
+) -> bool:
+    """Return True when both texts carry explicit date/time markers that represent distinct events."""
+    a_markers, a_years = a
+    b_markers, b_years = b
+    if not a_markers or not b_markers:
+        return False
+    if a_markers != b_markers:
+        return True
+    if a_years and b_years and a_years != b_years:
+        return True
+    return False
+
+
+def strip_quoted_and_forwarded_text(text: str) -> str:
+    """Strip quoted email lines, forwarded message bodies, and fenced code blocks.
+
+    Keeps only the user's own authored prose so dates or deadlines pasted from
+    forwarded emails, quotes, or code snippets do not create false radar proposals.
+    """
+    if not text:
+        return ""
+    cleaned = _FENCED_CODE_BLOCK_RE.sub("\n", text)
+    kept: list[str] = []
+    lines = cleaned.splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if _FORWARDED_HEADER_RE.match(line):
+            break
+        if _QUOTE_ATTRIBUTION_RE.match(line):
+            # Stop at quote attribution when followed by quoted or non-empty forwarded lines
+            rest = [l.strip() for l in lines[idx + 1 :] if l.strip()]
+            if rest and (rest[0].startswith(">") or len(rest) >= 1):
+                break
+        if stripped.startswith(">"):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
 
 def normalize_text(text: str, *, strip_numbers: bool = True) -> str:
     """Normalize text for stable similarity and repeat comparisons."""

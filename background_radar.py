@@ -32,8 +32,10 @@ from .conversation_guard import _is_trusted_reminder_mutation
 from .normalize import (
     fingerprint_text,
     format_preview_snippet,
+    is_oneshot_job_record,
     normalize_text,
     read_cron_jobs_snapshot,
+    strip_quoted_and_forwarded_text,
     text_similarity,
     token_overlap_score,
 )
@@ -75,6 +77,17 @@ _THIRD_PARTY_PATTERNS = (
     re.compile(r"\b(?:mein\s+kollege|meine\s+kollegin|ein\s+freund|eine\s+freundin|my\s+colleague|a\s+friend)\b", re.IGNORECASE),
 )
 
+# First-person action/obligation cues that override _THIRD_PARTY_PATTERNS when the user
+# themselves must act for someone else (e.g. picking up a friend/parent, bringing a child).
+_SELF_OBLIGATION_OVERRIDE_RE = re.compile(
+    r"\b(?:ich\s+(?:muss|darf|werde|soll|hole|bringe|fahre|kaufe|besorge|vorbereite|schenke)|"
+    r"abholen|hinbringen|mitbringen|zum\s+(?:arzt|impfen|bahnhof|flughafen)|"
+    r"geschenk\s+(?:kaufen|besorgen|vorbereiten)|"
+    r"i\s+(?:need|have|must)\s+to\s+(?:pick\s+up|fetch|drop\s+off|drive|bring|prepare|buy)|"
+    r"pick\s+up|fetch\s+(?:my|mum|mom|dad|a\s+friend)|drop\s+off|prepare\s+(?:a\s+)?gift)\b",
+    re.IGNORECASE,
+)
+
 _ACTIVE_TASK_STATUSES = frozenset({"active", "open", "todo", "pending", "in_progress", "in-progress"})
 _PREFERRED_PLATFORMS = ("telegram", "whatsapp", "signal", "slack", "discord")
 _MAX_VAULT_FILES = 400
@@ -110,7 +123,7 @@ def classify_external_priority(*, source: str, title: str, explicit_priority: An
         return exp
     src = (source or "").strip().lower()
     low_title = (title or "").strip().lower()
-    if src == "mail_calendar":
+    if src in {"mail_calendar", "source_health"}:
         return "high"
     if "vip mail:" in low_title or "vip-mail:" in low_title:
         return "high"
@@ -245,7 +258,7 @@ class BackgroundRadar:
             return None
         if rcfg.notify_channel == "telegram":
             return None
-        if (user_message or "").strip().lower().startswith(("/lookout", "/proact")):
+        if (user_message or "").strip().lower().startswith(("/lookout", "/proact", "/comms")):
             return None
 
         now_ts = int(self._now_provider().timestamp())
@@ -256,6 +269,154 @@ class BackgroundRadar:
         ids = [int(p["id"]) for p in unshown]
         self._store.mark_proposals_desktop_shown(ids, now_ts=now_ts)
         return {"context": _format_desktop_context_nudge(unshown)}
+
+    def on_pre_llm_call_nudge(
+        self,
+        *,
+        session_id: str = "",
+        user_message: str = "",
+        platform: str = "",
+    ) -> Optional[dict[str, str]]:
+        """Combined one-shot ``pre_llm_call`` nudge: Desktop proposals + cross-device overnight catch-up.
+
+        Runs on all interactive surfaces (Desktop, CLI, TUI, Telegram, WhatsApp, etc.) while
+        staying strictly silent on passive surfaces (cron, api_server/CarPlay, webhooks).
+        """
+        plat = (platform or "").strip().lower()
+        if plat in PASSIVE_SURFACES:
+            return None
+        msg_clean = (user_message or "").strip()
+        if not msg_clean or msg_clean.startswith("[hermes-lookout"):
+            return None
+        if msg_clean.lower().startswith(("/lookout", "/proact", "/comms")):
+            return None
+
+        cfg = self._get_config()
+        if not cfg.is_active:
+            return None
+
+        parts: list[str] = []
+        desktop_shown_count = 0
+        desktop_res = self.on_pre_llm_call_desktop_nudge(
+            session_id=session_id,
+            user_message=user_message,
+            platform=plat,
+        )
+        if desktop_res and desktop_res.get("context"):
+            parts.append(desktop_res["context"])
+            desktop_shown_count = 1
+
+        if cfg.background_radar.overnight_catchup:
+            catchup = self._build_overnight_catchup(
+                cfg=cfg,
+                platform=plat,
+                skip_waiting_proposals=bool(desktop_shown_count),
+            )
+            if catchup:
+                parts.append(catchup)
+
+        if not parts:
+            return None
+        return {"context": "\n\n".join(parts)}
+
+    def _build_overnight_catchup(
+        self,
+        *,
+        cfg: ProactiveConfig,
+        platform: str,
+        skip_waiting_proposals: bool = False,
+    ) -> Optional[str]:
+        """Build a one-shot context line for silent background work finished since the last chat."""
+        now_dt = self._now_provider()
+        now_ts = int(now_dt.timestamp())
+        tz = now_dt.tzinfo or timezone.utc
+
+        prev_ts = self._store.record_interactive_turn(now_ts=now_ts)
+        if prev_ts is None or prev_ts >= now_ts:
+            return None
+
+        held_rows = self._store.list_held_deliveries_since(prev_ts, limit=5)
+        held_job_ids = {str(r.get("job_id") or "") for r in held_rows}
+
+        seen_runs = self._store.get_catchup_seen_runs()
+        jobs = read_cron_jobs_snapshot(self._hermes_home_provider())
+        finished_jobs: list[tuple[int, str, str, str]] = []  # (run_ts, job_id, name, tag)
+        new_seen: dict[str, int] = {}
+
+        for job in jobs:
+            if not job.get("enabled", True):
+                continue
+            jid = str(job.get("id") or "").strip()
+            name = str(job.get("name") or jid or "unnamed").strip()
+            if not jid:
+                continue
+            if int(job.get("failure_streak") or 0) >= 2:
+                continue
+            last_status = str(job.get("last_status") or "").strip().lower()
+            if last_status in {"error", "failed", "failure"}:
+                continue
+            run_dt = _parse_iso_datetime(job.get("last_run_at"), default_tz=tz)
+            if run_dt is None:
+                continue
+            run_ts = int(run_dt.timestamp())
+            if run_ts <= prev_ts or run_ts <= seen_runs.get(jid, 0):
+                continue
+
+            no_agent = bool(job.get("no_agent"))
+            deliver_raw = str(job.get("deliver") or "").strip().lower()
+            is_silent_deliver = deliver_raw in {"local", "none", ""}
+            sched = job.get("schedule") if isinstance(job.get("schedule"), Mapping) else {}
+            sched_kind = str(sched.get("kind") or "").lower()
+            sched_mins = sched.get("minutes") if isinstance(sched.get("minutes"), (int, float)) else None
+
+            # Never spam high-frequency script pollers (e.g. every 1m/2m/10m no_agent watchers)
+            if no_agent:
+                if sched_kind == "interval" and sched_mins is not None and sched_mins < 60:
+                    continue
+                if not is_silent_deliver and jid not in held_job_ids:
+                    continue
+                tag = "silent" if is_silent_deliver else "held"
+            else:
+                origin_plat = ""
+                if isinstance(job.get("origin"), Mapping):
+                    origin_plat = str(job["origin"].get("platform") or "").strip().lower()
+                job_plat = origin_plat if deliver_raw == "origin" else deliver_raw
+                # Surface silent local runs, held deliveries, or cross-device completions
+                if is_silent_deliver:
+                    tag = "silent"
+                elif jid in held_job_ids:
+                    tag = "held"
+                elif job_plat and platform and job_plat != platform:
+                    tag = f"delivered on {job_plat}"
+                else:
+                    continue
+
+            finished_jobs.append((run_ts, jid, name, tag))
+            new_seen[jid] = run_ts
+
+        finished_jobs.sort(key=lambda item: item[0], reverse=True)
+        finished_jobs = finished_jobs[:4]
+
+        waiting_open: list[dict[str, Any]] = []
+        if not skip_waiting_proposals:
+            waiting_open = [
+                p
+                for p in self._store.list_unnotified_open_proposals(limit=5, now_ts=now_ts)
+                if int(p.get("created_at") or 0) > prev_ts
+            ]
+
+        if not finished_jobs and not held_rows and not waiting_open:
+            return None
+
+        if new_seen:
+            self._store.mark_catchup_runs_seen(new_seen, now_ts=now_ts)
+
+        return _format_overnight_catchup(
+            finished_jobs=finished_jobs,
+            held_rows=held_rows,
+            waiting_open=waiting_open,
+            tz=tz,
+        )
 
     def discover_vault_paths(self, cfg: Optional[ProactiveConfig] = None) -> list[Path]:
         """Discover configured + Family-Brain markdown vaults strictly read-only."""
@@ -508,6 +669,8 @@ class BackgroundRadar:
                     now_dt=now_dt,
                     stale_grace_hours=radar_cfg.stale_job_grace_hours,
                     stale_ticker_minutes=radar_cfg.stale_ticker_minutes,
+                    low_yield_min_runs=radar_cfg.low_yield_min_runs,
+                    low_yield_max_novel_ratio=radar_cfg.low_yield_max_novel_ratio,
                 )
                 candidates.extend(cron_found)
                 if _cron_jobs_snapshot_clean(home, jobs):
@@ -730,11 +893,21 @@ class BackgroundRadar:
         now_dt: Optional[datetime] = None,
         stale_grace_hours: float = 2.0,
         stale_ticker_minutes: int = 30,
+        low_yield_min_runs: int = 10,
+        low_yield_max_novel_ratio: float = 0.15,
     ) -> list[CandidateProposal]:
         results: list[CandidateProposal] = []
         now = now_dt or self._now_provider()
         tz = now.tzinfo or timezone.utc
         enabled_jobs = [j for j in jobs if j.get("enabled", True)]
+        eff_by_job: dict[str, dict[str, Any]] = {}
+        if low_yield_min_runs > 0:
+            try:
+                eff_by_job = self._store.cron_efficiency_stats(
+                    since_ts=int(now.timestamp()) - 7 * 86400
+                )["by_job"]
+            except Exception:
+                eff_by_job = {}
 
         # Dead-man check on Hermes cron ticker heartbeat (only when enabled jobs exist)
         if home is not None and enabled_jobs and stale_ticker_minutes > 0:
@@ -846,6 +1019,42 @@ class BackgroundRadar:
                     match_text=f"deliver all channels {name} {job_id}",
                     priority="low",
                 ))
+
+            # Low-yield / idle-noise detector (v1.1): flag agent jobs that ran frequently
+            # over the last 7d with almost all runs muted/silent and minimal novel output.
+            if (
+                low_yield_min_runs > 0
+                and not no_agent
+                and not already_failing
+                and not is_oneshot_job_record(job)
+                and job_id in eff_by_job
+            ):
+                st = eff_by_job[job_id]
+                total_runs = int(st.get("total_runs") or 0)
+                novel = int(st.get("novel_delivered") or 0)
+                rep_muted = int(st.get("repeat_muted") or 0)
+                self_silent = int(st.get("self_silent") or 0)
+                non_novel = rep_muted + self_silent
+                if (
+                    total_runs >= low_yield_min_runs
+                    and non_novel > 0
+                    and (novel / total_runs) <= low_yield_max_novel_ratio
+                ):
+                    fp = fingerprint_text(f"cron_health:low_yield:{job_id}", strip_numbers=False)
+                    results.append(CandidateProposal(
+                        fingerprint=fp,
+                        source="cron_health",
+                        title=f"Low-yield cron job: {name}",
+                        reason=(
+                            f"Job `{job_id}` ran {total_runs}× in 7d with only {novel} novel delivery(s) "
+                            f"({rep_muted} repeat-muted, {self_silent} silent) — high token/maintenance overhead."
+                        ),
+                        suggested_action=(
+                            f"Add or tighten a 0-token `monitor_script` change gate or widen the schedule for `{job_id}`."
+                        ),
+                        match_text=f"low yield idle noise cron {name} {job_id}",
+                        priority="low",
+                    ))
         return results
 
     # ── Source 5: Multi-profile read-only escalation funnel ───────────────
@@ -997,12 +1206,12 @@ class BackgroundRadar:
             is_api = src_low in {"api_server", "api"}
             if src_low in PASSIVE_SURFACES and not (include_api_sessions and is_api):
                 continue
-            text = content.strip()
-            if text.startswith("/"):
+            text = strip_quoted_and_forwarded_text(content).strip()
+            if len(text) < 18 or text.startswith("/"):
                 continue
             if any(p.search(text) for p in _OPTOUT_PATTERNS):
                 continue
-            if any(p.search(text) for p in _THIRD_PARTY_PATTERNS):
+            if any(p.search(text) for p in _THIRD_PARTY_PATTERNS) and not _SELF_OBLIGATION_OVERRIDE_RE.search(text):
                 continue
             if not any(p.search(text) for p in _COMMITMENT_PATTERNS):
                 continue
@@ -1260,6 +1469,36 @@ def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
         suffix = f" | Suggested: {action}" if action else ""
         prio_tag = "[HIGH] " if str(it.get("priority") or "normal").lower() == "high" else ""
         lines.append(f"- #{it['id']} {prio_tag}({it['source']}): {it['title']} — Why: {it['reason']}{suffix}")
+    return "\n".join(lines)
+
+
+def _format_overnight_catchup(
+    *,
+    finished_jobs: list[tuple[int, str, str, str]],
+    held_rows: list[dict[str, Any]],
+    waiting_open: list[dict[str, Any]],
+    tz: Any,
+) -> str:
+    lines = [
+        "[hermes-lookout catch-up — one-time cross-device background note]",
+        "Since the user's last interactive chat, background activity occurred silently:",
+    ]
+    if finished_jobs:
+        items = []
+        for run_ts, _jid, name, tag in finished_jobs:
+            hhmm = datetime.fromtimestamp(run_ts, tz=timezone.utc).astimezone(tz).strftime("%H:%M")
+            items.append(f"{name} ({hhmm}, {tag})")
+        lines.append(f"- Background job(s) finished: {', '.join(items)}")
+    if held_rows:
+        held_names = [f"{r.get('job_name') or r.get('job_id')} ({r.get('reason') or 'held'})" for r in held_rows[:4]]
+        lines.append(f"- Held cron delivery(s): {', '.join(held_names)}")
+    if waiting_open:
+        titles = [str(p.get("title") or "")[:60] for p in waiting_open[:3]]
+        lines.append(f"- Waiting Lookout inbox item(s) ({len(waiting_open)}): {'; '.join(titles)} (`/lookout inbox`)")
+    lines.append(
+        "Use this purely as awareness (mention briefly only if helpful or if the user asks what happened / what's next). "
+        "Do NOT run any tools unless asked."
+    )
     return "\n".join(lines)
 
 

@@ -27,7 +27,7 @@ from .tools import (
     build_lookout_inbox_handler,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 def _start_deferred_push_flusher(
@@ -85,6 +85,9 @@ def register(ctx: Any) -> None:
 
     def _set_desktop_nudge(enabled: bool) -> None:
         ctx.set_config("background_radar.desktop_nudge_on_chat", bool(enabled))
+
+    def _set_overnight_catchup(enabled: bool) -> None:
+        ctx.set_config("background_radar.overnight_catchup", bool(enabled))
 
     def _set_car_scan(enabled: bool) -> None:
         ctx.set_config("background_radar.scan_api_sessions", bool(enabled))
@@ -187,6 +190,7 @@ def register(ctx: Any) -> None:
         set_quiet_hours=_set_quiet_hours,
         set_proposal_expire_days=_set_proposal_expire_days,
         set_desktop_nudge=_set_desktop_nudge,
+        set_overnight_catchup=_set_overnight_catchup,
         set_car_scan=_set_car_scan,
         set_aggregate_profiles=_set_aggregate_profiles,
         gateway_injection_allowed=_gateway_injection_allowed,
@@ -257,7 +261,7 @@ def register(ctx: Any) -> None:
             # Any real user turn resets adaptive silence backoff
             if (user_message or "").strip() and not (user_message or "").strip().startswith("[hermes-lookout"):
                 radar.on_user_interaction(platform=eff_platform)
-            return radar.on_pre_llm_call_desktop_nudge(
+            return radar.on_pre_llm_call_nudge(
                 session_id=session_id,
                 user_message=user_message,
                 platform=eff_platform,
