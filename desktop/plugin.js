@@ -56,12 +56,6 @@ function createLookoutComponents(ctx) {
     const [busy, setBusy] = useState(false)
     const [tab, setTab] = useState('inbox')
     const [filter, setFilter] = useState('open')
-    const [quietInput, setQuietInput] = useState('22:00-07:30')
-    const [ttlInput, setTtlInput] = useState('7')
-    const [limitInput, setLimitInput] = useState('5')
-    const [vipInput, setVipInput] = useState('')
-    const [ignoreInput, setIgnoreInput] = useState('')
-    const [triageCapInput, setTriageCapInput] = useState('5')
     const [cals, setCals] = useState(null)
     const [warmup, setWarmup] = useState(null)
 
@@ -77,14 +71,6 @@ function createLookoutComponents(ctx) {
         .rest('/overview')
         .then((res) => {
           setData(res)
-          if (res && res.lookout) {
-            setQuietInput(res.lookout.quiet_hours || 'off')
-            setTtlInput(String(res.lookout.proposal_expire_days ?? 7))
-            setLimitInput(String(res.lookout.max_pushes_per_day ?? 5))
-          }
-          if (res && res.comms) {
-            setTriageCapInput(String(res.comms.max_llm_triage_per_scan ?? 5))
-          }
         })
         .catch((err) => {
           notify(`Failed to load Lookout: ${err?.message || err}`, 'error')
@@ -120,23 +106,6 @@ function createLookoutComponents(ctx) {
           body: { action, duration },
         }),
       )
-
-    const saveSettings = (patch) =>
-      mutate(() => ctx.rest('/settings', { method: 'POST', body: patch }))
-
-    const commsRule = (kind, op, value) => {
-      const clean = String(value || '').trim()
-      if (!clean) return
-      return mutate(() =>
-        ctx.rest('/comms/rules', {
-          method: 'POST',
-          body: { kind, op, value: clean },
-        }),
-      )
-    }
-
-    const commsTriage = (patch) =>
-      mutate(() => ctx.rest('/comms/triage', { method: 'POST', body: patch }))
 
     const forgetDecline = (id) =>
       mutate(() => ctx.rest(`/declines/${id}`, { method: 'DELETE' }))
@@ -212,25 +181,10 @@ function createLookoutComponents(ctx) {
             jsxs('div', {
               className: 'flex flex-wrap items-center gap-2',
               children: [
-                jsx('div', {
-                  className: 'inline-flex overflow-hidden rounded-md border border-(--ui-border)',
-                  children: ['off', 'shadow', 'suggest', 'full'].map((m) =>
-                    jsx(
-                      'button',
-                      {
-                        key: m,
-                        type: 'button',
-                        disabled: busy,
-                        className:
-                          lo.mode === m
-                            ? 'bg-(--ui-accent) px-2.5 py-1 text-xs font-semibold uppercase text-white'
-                            : 'px-2.5 py-1 text-xs font-medium uppercase text-(--ui-text-secondary) hover:bg-(--ui-bg-hover)',
-                        onClick: () => saveSettings({ mode: m }),
-                        children: m,
-                      },
-                      m,
-                    ),
-                  ),
+                jsx('span', {
+                  className:
+                    'rounded-md border border-(--ui-border) px-2.5 py-1 text-xs font-semibold uppercase text-(--ui-text-secondary)',
+                  children: `Mode: ${lo.mode || 'shadow'}`,
                 }),
                 jsx('button', {
                   type: 'button',
@@ -314,7 +268,7 @@ function createLookoutComponents(ctx) {
           children: [
             ['inbox', `Inbox (${counts.total_open || 0})`],
             ['declines', `Declines (${counts.declines || 0})`],
-            ['controls', 'Controls'],
+            ['controls', 'Settings (Read-Only)'],
             ['comms', 'Mail & Calendar'],
           ].map(([id, label]) =>
             jsx(
@@ -434,119 +388,75 @@ function createLookoutComponents(ctx) {
                 ),
               })),
 
-        // CONTROLS TAB
+        // SETTINGS TAB (read-only view; edits go via Settings -> Plugins or /lookout)
         tab === 'controls' &&
           jsxs('div', {
             className: 'grid gap-4 sm:grid-cols-2',
             children: [
               jsxs('div', {
-                className: 'flex flex-col gap-2.5 rounded-lg border border-(--ui-border) p-4',
+                className: 'flex flex-col gap-2.5 rounded-lg border border-(--ui-border) p-4 text-xs',
                 children: [
-                  jsx('div', { className: 'font-semibold', children: 'Toggles' }),
+                  jsx('div', { className: 'font-semibold text-sm', children: 'Active Modules & Delivery' }),
                   [
-                    ['Background Radar', 'radar_enabled', lo.radar_enabled],
-                    ['Gateway Pushes', 'notify_via_gateway', lo.notify_via_gateway],
-                    ['Telegram Inline Buttons', 'telegram_inline_buttons', lo.telegram_inline_buttons],
-                    ['Adaptive Silence', 'adaptive_silence', lo.adaptive_silence],
-                    ['Desktop Chat Nudge', 'desktop_nudge_on_chat', lo.desktop_nudge_on_chat],
-                    ['Overnight Catch-up', 'overnight_catchup', lo.overnight_catchup !== false],
-                  ].map(([label, key, val]) =>
+                    ['Operating Mode', String(lo.mode || 'shadow').toUpperCase()],
+                    ['Background Radar', lo.radar_enabled ? 'ON' : 'OFF'],
+                    ['Gateway Pushes', lo.notify_via_gateway ? 'ON' : 'OFF'],
+                    ['Notify Channel', lo.notify_channel || 'auto'],
+                    ['Telegram Inline Buttons', lo.telegram_inline_buttons ? 'ON' : 'OFF'],
+                    ['Adaptive Silence', lo.adaptive_silence ? 'ON' : 'OFF'],
+                    ['Desktop Chat Nudge', lo.desktop_nudge_on_chat ? 'ON' : 'OFF'],
+                    ['Overnight Catch-up', lo.overnight_catchup !== false ? 'ON' : 'OFF'],
+                  ].map(([label, val]) =>
                     jsxs(
                       'div',
                       {
-                        key,
-                        className: 'flex items-center justify-between text-xs',
+                        key: label,
+                        className: 'flex items-center justify-between',
                         children: [
-                          jsx('span', { children: label }),
-                          jsx('button', {
-                            type: 'button',
-                            className: val ? btnPrimary : btnBase,
-                            disabled: busy,
-                            onClick: () => saveSettings({ [key]: !val }),
-                            children: val ? 'ON' : 'OFF',
-                          }),
+                          jsx('span', { className: 'text-(--ui-text-secondary)', children: label }),
+                          jsx('span', { className: 'rounded border border-(--ui-border) px-2 py-0.5 font-medium', children: val }),
                         ],
                       },
-                      key,
+                      label,
                     ),
                   ),
                 ],
               }),
               jsxs('div', {
-                className: 'flex flex-col gap-3 rounded-lg border border-(--ui-border) p-4 text-xs',
+                className: 'flex flex-col gap-2.5 rounded-lg border border-(--ui-border) p-4 text-xs',
                 children: [
-                  jsx('div', { className: 'font-semibold text-sm', children: 'Quiet Hours & Limits' }),
-                  jsxs('div', {
-                    className: 'flex items-center justify-between gap-2',
-                    children: [
-                      jsx('span', { children: 'Quiet Hours' }),
-                      jsxs('div', {
-                        className: 'flex gap-1.5',
+                  jsx('div', { className: 'font-semibold text-sm', children: 'Quiet Hours, Limits & How to Edit' }),
+                  [
+                    ['Quiet Hours', lo.quiet_hours || 'off'],
+                    ['Inbox Auto-TTL', lo.proposal_expire_days ? `${lo.proposal_expire_days} days` : 'off'],
+                    ['Daily Push Cap', lo.max_pushes_per_day === 0 ? 'unlimited' : `${lo.max_pushes_per_day ?? 5} / day`],
+                    ['Saved Interruptions (7d)', String((lo.delivery_stats_7d && lo.delivery_stats_7d.saved_interruptions) || 0)],
+                    ['Radar Sources', (lo.sources || []).join(', ') || 'none'],
+                  ].map(([label, val]) =>
+                    jsxs(
+                      'div',
+                      {
+                        key: label,
+                        className: 'flex items-center justify-between gap-2',
                         children: [
-                          jsx('input', {
-                            className: 'w-28 rounded border border-(--ui-border) bg-transparent px-2 py-1 text-xs',
-                            value: quietInput,
-                            onChange: (e) => setQuietInput(e.target.value),
-                          }),
-                          jsx('button', { type: 'button', className: btnPrimary, disabled: busy, onClick: () => saveSettings({ quiet_hours: quietInput }), children: 'Save' }),
+                          jsx('span', { className: 'text-(--ui-text-secondary)', children: label }),
+                          jsx('span', { className: 'font-medium', children: val }),
                         ],
-                      }),
-                    ],
-                  }),
-                  jsxs('div', {
-                    className: 'flex items-center justify-between gap-2',
-                    children: [
-                      jsx('span', { children: 'Auto-TTL (days)' }),
-                      jsxs('div', {
-                        className: 'flex gap-1.5',
-                        children: [
-                          jsx('input', {
-                            type: 'number',
-                            className: 'w-20 rounded border border-(--ui-border) bg-transparent px-2 py-1 text-xs',
-                            value: ttlInput,
-                            onChange: (e) => setTtlInput(e.target.value),
-                          }),
-                          jsx('button', {
-                            type: 'button',
-                            className: btnPrimary,
-                            disabled: busy,
-                            onClick: () => saveSettings({ proposal_expire_days: parseInt(ttlInput, 10) || 0 }),
-                            children: 'Save',
-                          }),
-                        ],
-                      }),
-                    ],
-                  }),
-                  jsxs('div', {
-                    className: 'flex items-center justify-between gap-2',
-                    children: [
-                      jsx('span', { children: 'Daily Push Cap' }),
-                      jsxs('div', {
-                        className: 'flex gap-1.5',
-                        children: [
-                          jsx('input', {
-                            type: 'number',
-                            className: 'w-20 rounded border border-(--ui-border) bg-transparent px-2 py-1 text-xs',
-                            value: limitInput,
-                            onChange: (e) => setLimitInput(e.target.value),
-                          }),
-                          jsx('button', {
-                            type: 'button',
-                            className: btnPrimary,
-                            disabled: busy,
-                            onClick: () => saveSettings({ max_pushes_per_day: parseInt(limitInput, 10) || 0 }),
-                            children: 'Save',
-                          }),
-                        ],
-                      }),
-                    ],
+                      },
+                      label,
+                    ),
+                  ),
+                  jsx('div', {
+                    className: 'mt-2 rounded-md border border-dashed border-(--ui-border) p-2.5 text-[11px] text-(--ui-text-tertiary)',
+                    children:
+                      'This panel never rewrites config.yaml. Change settings via Settings -> Plugins -> Hermes Lookout, or in chat via /lookout mode, /lookout quiet, /lookout radar, /lookout notify, or natural language.',
                   }),
                 ],
               }),
             ],
           }),
 
-        // COMMS TAB
+        // COMMS TAB (read-only rules snapshot + read-only discovery/warmup helpers)
         tab === 'comms' &&
           jsxs('div', {
             className: 'grid gap-4 sm:grid-cols-2',
@@ -554,82 +464,42 @@ function createLookoutComponents(ctx) {
               jsxs('div', {
                 className: 'flex flex-col gap-2.5 rounded-lg border border-(--ui-border) p-4 text-xs',
                 children: [
-                  jsx('div', { className: 'font-semibold text-sm', children: 'VIP & Ignore Senders' }),
-                  jsxs('div', {
-                    className: 'flex gap-1.5',
-                    children: [
-                      jsx('input', {
-                        className: 'flex-1 rounded border border-(--ui-border) bg-transparent px-2 py-1',
-                        placeholder: 'Add VIP (email or @domain)',
-                        value: vipInput,
-                        onChange: (e) => setVipInput(e.target.value),
-                      }),
-                      jsx('button', {
-                        type: 'button',
-                        className: btnPrimary,
-                        disabled: busy || !vipInput.trim(),
-                        onClick: () => {
-                          commsRule('vip', 'add', vipInput)
-                          setVipInput('')
-                        },
-                        children: '+ VIP',
-                      }),
-                    ],
-                  }),
+                  jsx('div', { className: 'font-semibold text-sm', children: 'VIP & Ignore Senders (Read-Only)' }),
+                  jsx('div', { className: 'text-[11px] uppercase text-(--ui-text-tertiary)', children: 'VIP Senders' }),
                   jsx('div', {
                     className: 'flex flex-wrap gap-1.5',
-                    children: (comms.vip_senders || []).map((s) =>
-                      jsxs(
-                        'span',
-                        {
-                          key: s,
-                          className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-border) px-2 py-0.5',
-                          children: [
-                            s,
-                            jsx('button', { type: 'button', onClick: () => commsRule('vip', 'remove', s), children: '×' }),
-                          ],
-                        },
-                        s,
-                      ),
-                    ),
+                    children:
+                      (comms.vip_senders || []).length === 0
+                        ? jsx('span', { className: 'text-(--ui-text-tertiary)', children: 'No VIP senders configured.' })
+                        : (comms.vip_senders || []).map((s) =>
+                            jsx(
+                              'span',
+                              {
+                                key: s,
+                                className: 'inline-flex items-center rounded-full border border-(--ui-border) px-2 py-0.5',
+                                children: s,
+                              },
+                              s,
+                            ),
+                          ),
                   }),
-                  jsxs('div', {
-                    className: 'mt-1 flex gap-1.5',
-                    children: [
-                      jsx('input', {
-                        className: 'flex-1 rounded border border-(--ui-border) bg-transparent px-2 py-1',
-                        placeholder: 'Add Ignore (email or @domain)',
-                        value: ignoreInput,
-                        onChange: (e) => setIgnoreInput(e.target.value),
-                      }),
-                      jsx('button', {
-                        type: 'button',
-                        className: btnBase,
-                        disabled: busy || !ignoreInput.trim(),
-                        onClick: () => {
-                          commsRule('ignore', 'add', ignoreInput)
-                          setIgnoreInput('')
-                        },
-                        children: '+ Ignore',
-                      }),
-                    ],
-                  }),
+                  jsx('div', { className: 'mt-1 text-[11px] uppercase text-(--ui-text-tertiary)', children: 'Ignored Senders' }),
                   jsx('div', {
                     className: 'flex flex-wrap gap-1.5',
-                    children: (comms.ignore_senders || []).map((s) =>
-                      jsxs(
-                        'span',
-                        {
-                          key: s,
-                          className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-border) px-2 py-0.5',
-                          children: [
-                            s,
-                            jsx('button', { type: 'button', onClick: () => commsRule('ignore', 'remove', s), children: '×' }),
-                          ],
-                        },
-                        s,
-                      ),
-                    ),
+                    children:
+                      (comms.ignore_senders || []).length === 0
+                        ? jsx('span', { className: 'text-(--ui-text-tertiary)', children: 'No ignored senders configured.' })
+                        : (comms.ignore_senders || []).map((s) =>
+                            jsx(
+                              'span',
+                              {
+                                key: s,
+                                className: 'inline-flex items-center rounded-full border border-(--ui-border) px-2 py-0.5',
+                                children: s,
+                              },
+                              s,
+                            ),
+                          ),
                   }),
                   jsx('button', {
                     type: 'button',
@@ -647,15 +517,12 @@ function createLookoutComponents(ctx) {
                           'div',
                           {
                             key: c.email,
-                            className: 'flex items-center justify-between gap-2',
+                            className: 'flex flex-wrap items-center justify-between gap-2',
                             children: [
                               jsx('span', { children: `${c.email} (${c.count})` }),
-                              jsx('button', {
-                                type: 'button',
-                                className: btnPrimary,
-                                disabled: busy,
-                                onClick: () => commsRule('vip', 'add', c.email),
-                                children: '+ VIP',
+                              jsx('code', {
+                                className: 'rounded bg-(--ui-bg-hover) px-1.5 py-0.5 text-[10px]',
+                                children: `/comms vip add ${c.email}`,
                               }),
                             ],
                           },
@@ -663,58 +530,65 @@ function createLookoutComponents(ctx) {
                         ),
                       ),
                     }),
+                  jsx('div', {
+                    className: 'mt-1 rounded-md border border-dashed border-(--ui-border) p-2.5 text-[11px] text-(--ui-text-tertiary)',
+                    children:
+                      'Edit Mail & Calendar rules in hermes-lookout-comms via /comms vip, /comms ignore, /comms triage, /comms calendar, or natural language (comms_rules).',
+                  }),
                 ],
               }),
               jsxs('div', {
                 className: 'flex flex-col gap-2.5 rounded-lg border border-(--ui-border) p-4 text-xs',
                 children: [
-                  jsx('div', { className: 'font-semibold text-sm', children: 'Stage 2 AI Header Triage & Calendars' }),
+                  jsx('div', { className: 'font-semibold text-sm', children: 'Stage 2 AI Header Triage, Health & Calendars' }),
                   jsxs('div', {
                     className: 'flex items-center justify-between gap-2',
                     children: [
-                      jsx('span', { children: 'Opt-in AI Header Triage (From + Subject)' }),
-                      jsx('button', {
-                        type: 'button',
-                        className: comms.llm_triage ? btnPrimary : btnBase,
-                        disabled: busy,
-                        onClick: () => commsTriage({ enabled: !comms.llm_triage }),
-                        children: comms.llm_triage ? 'ON (cached)' : 'OFF (0 tokens)',
-                      }),
-                    ],
-                  }),
-                  jsxs('div', {
-                    className: 'flex items-center justify-between gap-2',
-                    children: [
+                      jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Stage 2 AI Header Triage' }),
                       jsx('span', {
-                        className: 'text-(--ui-text-tertiary)',
-                        children: `Max uncached/scan (cached: ${comms.triage_cache_count || 0})`,
-                      }),
-                      jsxs('div', {
-                        className: 'flex gap-1.5',
-                        children: [
-                          jsx('input', {
-                            type: 'number',
-                            min: 1,
-                            max: 20,
-                            className: 'w-16 rounded border border-(--ui-border) bg-transparent px-2 py-1 text-xs',
-                            value: triageCapInput,
-                            onChange: (e) => setTriageCapInput(e.target.value),
-                          }),
-                          jsx('button', {
-                            type: 'button',
-                            className: btnBase,
-                            disabled: busy,
-                            onClick: () => commsTriage({ max_per_scan: parseInt(triageCapInput, 10) || 5 }),
-                            children: 'Save',
-                          }),
-                        ],
+                        className: 'rounded border border-(--ui-border) px-2 py-0.5 font-medium',
+                        children: comms.llm_triage
+                          ? `ON (max ${comms.max_llm_triage_per_scan || 5}/scan · cached ${comms.triage_cache_count || 0})`
+                          : 'OFF (0 tokens)',
                       }),
                     ],
                   }),
-                  jsx('div', {
-                    className: 'text-[11px] text-(--ui-text-tertiary)',
-                    children: 'Headers-only (never bodies, never bulk/promo). Pin a dedicated model under auxiliary.lookout_mail_triage.',
+                  jsxs('div', {
+                    className: 'flex items-center justify-between gap-2',
+                    children: [
+                      jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Mail Accounts / IMAP IDLE' }),
+                      jsx('span', {
+                        className: 'font-medium',
+                        children: `${(comms.mail_accounts || ['default']).join(', ')} · IDLE ${comms.realtime_idle ? 'ON' : 'OFF'}`,
+                      }),
+                    ],
                   }),
+                  (comms.source_health || []).length > 0 &&
+                    jsxs('div', {
+                      className: 'flex flex-col gap-1',
+                      children: [
+                        jsx('div', { className: 'text-[11px] uppercase text-(--ui-text-tertiary)', children: 'Source Health' }),
+                        ...(comms.source_health || []).map((h) =>
+                          jsxs(
+                            'div',
+                            {
+                              key: h.source,
+                              className: 'flex items-center justify-between gap-2',
+                              children: [
+                                jsx('span', { children: h.source }),
+                                jsx('span', {
+                                  className: h.degraded ? 'font-medium text-amber-400' : 'text-(--ui-text-tertiary)',
+                                  children: h.degraded
+                                    ? `degraded (${h.consecutive_failures}×)`
+                                    : `ok${h.last_ok_at ? ` · ${h.last_ok_at}` : ''}`,
+                                }),
+                              ],
+                            },
+                            h.source,
+                          ),
+                        ),
+                      ],
+                    }),
                   jsx('div', { className: 'mt-1 font-semibold text-sm', children: 'Google Calendars (Read-Only)' }),
                   jsx('div', {
                     className: 'text-(--ui-text-tertiary)',
@@ -736,16 +610,13 @@ function createLookoutComponents(ctx) {
                           'div',
                           {
                             key: c.id,
-                            className: 'flex items-center justify-between gap-2',
+                            className: 'flex flex-wrap items-center justify-between gap-2',
                             children: [
                               jsx('span', { children: `${c.summary}${c.active ? ' (active)' : ''}` }),
                               !c.active &&
-                                jsx('button', {
-                                  type: 'button',
-                                  className: btnPrimary,
-                                  disabled: busy,
-                                  onClick: () => commsRule('calendar', 'add', c.id),
-                                  children: '+ Add',
+                                jsx('code', {
+                                  className: 'rounded bg-(--ui-bg-hover) px-1.5 py-0.5 text-[10px]',
+                                  children: `/comms calendar add ${c.id}`,
                                 }),
                             ],
                           },

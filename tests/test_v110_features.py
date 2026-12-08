@@ -508,6 +508,15 @@ class TestV110Features(unittest.TestCase):
         svc = api.LookoutDashboardService(
             home_provider=lambda: self.home,
             now_provider=lambda: self.clock,
+            config_provider=lambda: {
+                "plugins": {
+                    "enabled": ["hermes-lookout", "hermes-lookout-comms"],
+                    "entries": {
+                        "hermes-lookout": {"settings": {"mode": "suggest", "background_radar": {"overnight_catchup": True}}},
+                        "hermes-lookout-comms": {"settings": {"mode": "active"}},
+                    },
+                }
+            },
         )
         ov = svc.get_overview()
         self.assertEqual(ov["lookout"]["delivery_stats_7d"]["repeat_muted"], 2)
@@ -517,12 +526,6 @@ class TestV110Features(unittest.TestCase):
         self.assertEqual(ov["comms"]["source_health"][0]["source"], "calendar")
         self.assertTrue(ov["comms"]["source_health"][0]["degraded"])
         self.assertEqual(ov["comms"]["source_health"][0]["consecutive_failures"], 2)
-
-        if api.yaml is not None:
-            upd = svc.update_settings({"overnight_catchup": False})
-            self.assertTrue(upd["ok"])
-            ov2 = svc.get_overview()
-            self.assertFalse(ov2["lookout"]["overnight_catchup"])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 {
   "name": "hermes-lookout",
   "label": "Lookout",
-  "description": "Zero-token proactive inbox triage, quiet hours, adaptive silence, Telegram one-tap buttons, and read-only Mail & Calendar rules.",
+  "description": "Zero-token proactive inbox triage, quiet hours, adaptive silence, Telegram one-tap buttons, and read-only settings & Mail/Calendar overview.",
   "icon": "Eye",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "tab": {
     "path": "/lookout",
     "position": "after:analytics"

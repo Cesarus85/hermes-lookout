@@ -27,7 +27,7 @@ from .tools import (
     build_lookout_inbox_handler,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 
 def _start_deferred_push_flusher(
@@ -95,14 +95,11 @@ def register(ctx: Any) -> None:
     def _set_aggregate_profiles(profiles: list[str]) -> None:
         ctx.set_config("background_radar.aggregate_profiles", list(profiles))
 
-    def _gateway_injection_allowed() -> bool:
-        try:
-            checker = getattr(ctx, "_gateway_injection_allowed", None)
-            if callable(checker):
-                return bool(checker())
-        except Exception:
-            pass
-        return False
+    last_injection_allowed: list[Optional[bool]] = [None]
+
+    def _gateway_injection_status() -> Optional[bool]:
+        """Report gateway injection permission observed from ``ctx.inject_message`` results."""
+        return last_injection_allowed[0]
 
     def _in_cron() -> bool:
         try:
@@ -133,14 +130,20 @@ def register(ctx: Any) -> None:
 
     def _inject_origin_safe(text: str, origin: dict[str, Any]) -> bool:
         try:
-            return bool(ctx.inject_message(text, origin=origin))
+            ok = bool(ctx.inject_message(text, origin=origin))
+            last_injection_allowed[0] = ok
+            return ok
         except Exception:
+            last_injection_allowed[0] = False
             return False
 
     def _inject_session_safe(text: str, session_key: str) -> bool:
         try:
-            return bool(ctx.inject_message(text, session_key=session_key))
+            ok = bool(ctx.inject_message(text, session_key=session_key))
+            last_injection_allowed[0] = ok
+            return ok
         except Exception:
+            last_injection_allowed[0] = False
             return False
 
     guard = ConversationGuard(
@@ -193,7 +196,7 @@ def register(ctx: Any) -> None:
         set_overnight_catchup=_set_overnight_catchup,
         set_car_scan=_set_car_scan,
         set_aggregate_profiles=_set_aggregate_profiles,
-        gateway_injection_allowed=_gateway_injection_allowed,
+        gateway_injection_allowed=_gateway_injection_status,
     )
 
     tg_bridge = TelegramButtonBridge(

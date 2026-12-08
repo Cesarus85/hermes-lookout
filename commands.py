@@ -93,7 +93,7 @@ class ProactiveController:
         set_overnight_catchup: Optional[Callable[[bool], None]] = None,
         set_car_scan: Optional[Callable[[bool], None]] = None,
         set_aggregate_profiles: Optional[Callable[[list[str]], None]] = None,
-        gateway_injection_allowed: Optional[Callable[[], bool]] = None,
+        gateway_injection_allowed: Optional[Callable[[], Optional[bool]]] = None,
         native_cards_detector: Callable[[], bool] = detect_native_schedule_cards,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
@@ -116,7 +116,7 @@ class ProactiveController:
         self._set_overnight_catchup = set_overnight_catchup
         self._set_car_scan = set_car_scan
         self._set_aggregate_profiles = set_aggregate_profiles
-        self._gateway_injection_allowed = gateway_injection_allowed or (lambda: False)
+        self._gateway_injection_status = gateway_injection_allowed or (lambda: None)
         self._native_cards_detector = native_cards_detector
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
 
@@ -434,7 +434,13 @@ class ProactiveController:
         if sub not in {"on", "off"}:
             target = self._radar.resolve_notify_target() if self._radar else None
             target_str = f"{target['platform']}" if target else "not detected"
-            perm = "granted" if self._gateway_injection_allowed() else "not granted yet"
+            gw_state = self._gateway_injection_status()
+            if gw_state is True:
+                perm = "verified (last inject succeeded)"
+            elif gw_state is False:
+                perm = "not granted (last inject returned False; set allow_gateway_injection: true)"
+            else:
+                perm = "unverified (run /lookout notify test)"
             limit_label = "unlimited" if cfg.max_pushes_per_day == 0 else f"{cfg.max_pushes_per_day}/day"
             unanswered, _ = self._store.get_adaptive_push_state()
             btn_live = "connected" if self._telegram_buttons_connected() else "standby"
@@ -454,16 +460,22 @@ class ProactiveController:
         self._set_notify_enabled(enabled)
         if not enabled:
             return f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`off`** (findings stay quietly in `/lookout inbox`)."
-        if not self._gateway_injection_allowed():
+        gw_state = self._gateway_injection_status()
+        if gw_state is False:
             return (
-                "Active radar notifications are now **`on`** — to allow Hermes to proactively message your chat, "
-                "set `allow_gateway_injection: true` once under `plugins.entries.hermes-lookout` in `config.yaml`."
+                "Active radar notifications are now **`on`** — last gateway injection was not allowed. "
+                "Set `allow_gateway_injection: true` under `plugins.entries.hermes-lookout` in `config.yaml`, "
+                "then run `/lookout notify test`."
             )
         limit_str = "unlimited" if cfg.max_pushes_per_day == 0 else f"max {cfg.max_pushes_per_day}/day"
+        perm_hint = (
+            " Run `/lookout notify test` to verify delivery (requires `allow_gateway_injection: true` under `plugins.entries.hermes-lookout`)."
+            if gw_state is None
+            else " Run `/lookout notify test` to verify delivery."
+        )
         return (
             f"Active radar notifications for profile `{self._profile_name_provider()}` are now **`on`** "
-            f"(channel: `{cfg.notify_channel}`, {limit_str}, respecting quiet hours). "
-            "Run `/lookout notify test` to verify delivery."
+            f"(channel: `{cfg.notify_channel}`, {limit_str}, respecting quiet hours).{perm_hint}"
         )
 
     def _handle_inbox(self, args: list[str]) -> str:
@@ -651,7 +663,13 @@ class ProactiveController:
         vaults = [v.name for v in self._radar.discover_vault_paths(cfg)] if self._radar else []
         target = self._radar.resolve_notify_target(cfg) if self._radar else None
         target_desc = f"{target['platform']}" if target else "none"
-        gw_perm = "allowed" if self._gateway_injection_allowed() else "not granted (set allow_gateway_injection: true)"
+        gw_state = self._gateway_injection_status()
+        if gw_state is True:
+            gw_perm = "allowed (verified via ctx.inject_message)"
+        elif gw_state is False:
+            gw_perm = "not granted (last ctx.inject_message returned False; set allow_gateway_injection: true)"
+        else:
+            gw_perm = "unverified (run /lookout notify test; requires allow_gateway_injection: true)"
         desktop_sid = self._radar.active_desktop_session_id() if self._radar else None
         ttl_label = "off" if cfg.background_radar.proposal_expire_days <= 0 else f"{cfg.background_radar.proposal_expire_days}d"
         unanswered, _ = self._store.get_adaptive_push_state()

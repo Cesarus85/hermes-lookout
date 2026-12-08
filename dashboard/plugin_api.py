@@ -3,10 +3,12 @@
 Safety & zero-residue invariants:
 - Reads/writes ONLY ``<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db`` and reads
   ``<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db`` strictly read-only (``?mode=ro``).
-- Config updates mutate ONLY ``plugins.entries.hermes-lookout.settings.*`` and
-  ``plugins.entries.hermes-lookout-comms.settings.*`` inside ``<HERMES_HOME>/config.yaml``
-  via atomic temp-file replacement — never touching ``SOUL.md``, ``MEMORY.md``,
-  ``cron/jobs.json``, ``auth.json``, or unrelated config keys.
+- Never reads or writes ``config.yaml`` directly and has zero third-party Python dependencies.
+  Active plugin settings are read strictly read-only via Hermes's official public
+  ``hermes_cli.config.load_config_readonly()`` API. Settings edits go through Hermes's own
+  config writer (``/lookout`` commands via ``ctx.set_config``, Desktop Settings -> Plugins,
+  or ``hermes-lookout-comms``'s own ``/comms`` & ``comms_rules`` interface).
+- Never touches ``SOUL.md``, ``MEMORY.md``, ``cron/jobs.json``, ``auth.json``, or foreign config keys.
 - Calendar discovery (``/comms/calendars/discover``) delegates to the installed
   ``hermes-lookout-comms`` companion (which uses Hermes's official ``oauth:`` grant via
   ``credentialed_provider_request`` — never reading credential files directly).
@@ -19,20 +21,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
-import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
-import threading
-import time
 from typing import Any, Callable, Mapping, Optional
-
-try:
-    import yaml  # type: ignore[import-untyped]
-except Exception:  # pragma: no cover
-    yaml = None  # type: ignore[assignment]
 
 try:
     from fastapi import APIRouter, HTTPException
@@ -42,11 +35,8 @@ except Exception:  # pragma: no cover - allows pure-stdlib unit tests without fa
     HTTPException = None  # type: ignore[assignment]
     BaseModel = object  # type: ignore[assignment]
 
-VALID_MODES = frozenset({"off", "shadow", "suggest", "full"})
-VALID_CHANNELS = frozenset({"auto", "telegram", "desktop", "both"})
 _DURATION_RE = re.compile(r"^(\d+)([mhd])$", re.IGNORECASE)
 _CLOCK_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
-_CONFIG_LOCK = threading.RLock()
 
 
 def resolve_hermes_home() -> Path:
@@ -56,33 +46,6 @@ def resolve_hermes_home() -> Path:
         return Path(get_hermes_home()).expanduser()
     except Exception:
         return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
-
-
-def _parse_hhmm(value: str) -> Optional[int]:
-    if ":" not in value:
-        return None
-    parts = value.split(":", 1)
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-        return None
-    h, m = int(parts[0]), int(parts[1])
-    if not (0 <= h <= 23 and 0 <= m <= 59):
-        return None
-    return h * 60 + m
-
-
-def validate_quiet_hours(raw: str) -> Optional[str]:
-    """Return canonical ``HH:MM-HH:MM`` or ``""`` (for off), or ``None`` if invalid."""
-    text = (raw or "").strip()
-    if not text or text.lower() in {"off", "none", "disabled"}:
-        return ""
-    if "-" not in text:
-        return None
-    left, right = (p.strip() for p in text.split("-", 1))
-    s = _parse_hhmm(left)
-    e = _parse_hhmm(right)
-    if s is None or e is None or s == e:
-        return None
-    return f"{left}-{right}"
 
 
 def parse_snooze_until(spec: str, now_dt: datetime) -> Optional[datetime]:
@@ -135,61 +98,19 @@ def _fmt_ts(ts: Optional[int]) -> str:
         return ""
 
 
-def _read_yaml_config(home: Path) -> dict[str, Any]:
-    cfg_path = home / "config.yaml"
-    if not cfg_path.is_file() or yaml is None:
-        return {}
+def _read_readonly_config() -> Mapping[str, Any]:
+    """Read the active Hermes profile config strictly read-only via Hermes's public API.
+
+    Never mutates the returned mapping, never reads or writes ``config.yaml`` directly,
+    and requires zero third-party packages.
+    """
     try:
-        parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
+        from hermes_cli.config import load_config_readonly
+
+        parsed = load_config_readonly()
+        return parsed if isinstance(parsed, Mapping) else {}
     except Exception:
         return {}
-
-
-def _write_plugin_entry_settings(
-    home: Path,
-    plugin_name: str,
-    mutator: Callable[[dict[str, Any]], None],
-) -> dict[str, Any]:
-    """Atomically mutate ONLY ``plugins.entries.<plugin_name>.settings`` in ``config.yaml``."""
-    if yaml is None:
-        raise RuntimeError("PyYAML is required to update plugin settings.")
-    cfg_path = home / "config.yaml"
-    with _CONFIG_LOCK:
-        raw = _read_yaml_config(home)
-        plugins = raw.setdefault("plugins", {})
-        if not isinstance(plugins, dict):
-            plugins = {}
-            raw["plugins"] = plugins
-        entries = plugins.setdefault("entries", {})
-        if not isinstance(entries, dict):
-            entries = {}
-            plugins["entries"] = entries
-        entry = entries.setdefault(plugin_name, {})
-        if not isinstance(entry, dict):
-            entry = {}
-            entries[plugin_name] = entry
-        settings = entry.setdefault("settings", {})
-        if not isinstance(settings, dict):
-            settings = {}
-            entry["settings"] = settings
-
-        mutator(settings)
-
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        dumped = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".config_lookout_", suffix=".yaml", dir=str(cfg_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(dumped)
-            os.replace(tmp_name, cfg_path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-        return dict(settings)
 
 
 def _open_ledger_rw(home: Path) -> sqlite3.Connection:
@@ -382,16 +303,27 @@ class LookoutDashboardService:
         *,
         home_provider: Callable[[], Path] = resolve_hermes_home,
         now_provider: Optional[Callable[[], datetime]] = None,
+        config_provider: Optional[Callable[[], Mapping[str, Any]]] = None,
         calendar_discover_fn: Optional[Callable[..., tuple[list[dict[str, str]], Optional[str]]]] = None,
         warmup_fn: Optional[Callable[[Path, Mapping[str, Any]], tuple[list[dict[str, Any]], int, str, Optional[str]]]] = None,
     ) -> None:
         self._home_provider = home_provider
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
+        self._config_provider = config_provider
         self._calendar_discover_fn = calendar_discover_fn
         self._warmup_fn = warmup_fn
 
     def _home(self) -> Path:
         return self._home_provider()
+
+    def _read_config(self) -> Mapping[str, Any]:
+        if self._config_provider is not None:
+            try:
+                cfg = self._config_provider()
+                return cfg if isinstance(cfg, Mapping) else {}
+            except Exception:
+                return {}
+        return _read_readonly_config()
 
     def get_overview(self) -> dict[str, Any]:
         home = self._home()
@@ -399,7 +331,7 @@ class LookoutDashboardService:
         now_ts = int(now_dt.timestamp())
         day_start = _local_day_start_ts(now_dt)
 
-        raw_cfg = _read_yaml_config(home)
+        raw_cfg = self._read_config()
         plugins = raw_cfg.get("plugins") if isinstance(raw_cfg.get("plugins"), dict) else {}
         enabled_list = set(str(x) for x in (plugins.get("enabled") or []))
         entries = plugins.get("entries") if isinstance(plugins.get("entries"), dict) else {}
@@ -642,7 +574,7 @@ class LookoutDashboardService:
             )
 
             if act == "decline":
-                raw_cfg = _read_yaml_config(home)
+                raw_cfg = self._read_config()
                 cg = (
                     (raw_cfg.get("plugins") or {})
                     .get("entries", {})
@@ -688,151 +620,9 @@ class LookoutDashboardService:
         finally:
             conn.close()
 
-    def update_settings(self, updates: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(updates, Mapping):
-            raise ValueError("Invalid settings payload.")
-
-        def _apply(settings: dict[str, Any]) -> None:
-            if "mode" in updates:
-                mode = str(updates["mode"] or "").strip().lower()
-                if mode not in VALID_MODES:
-                    raise ValueError(f"Invalid mode {mode!r} (allowed: off, shadow, suggest, full).")
-                settings["mode"] = mode
-
-            dg = settings.setdefault("delivery_gate", {})
-            if not isinstance(dg, dict):
-                dg = {}
-                settings["delivery_gate"] = dg
-            if "quiet_hours" in updates:
-                qh = validate_quiet_hours(str(updates["quiet_hours"] or ""))
-                if qh is None:
-                    raise ValueError("Invalid quiet_hours (expected HH:MM-HH:MM or off).")
-                dg["quiet_hours"] = qh
-
-            br = settings.setdefault("background_radar", {})
-            if not isinstance(br, dict):
-                br = {}
-                settings["background_radar"] = br
-
-            if "radar_enabled" in updates:
-                br["enabled"] = bool(updates["radar_enabled"])
-            if "notify_via_gateway" in updates:
-                br["notify_via_gateway"] = bool(updates["notify_via_gateway"])
-            if "adaptive_silence" in updates:
-                br["adaptive_silence"] = bool(updates["adaptive_silence"])
-            if "telegram_inline_buttons" in updates:
-                br["telegram_inline_buttons"] = bool(updates["telegram_inline_buttons"])
-            if "desktop_nudge_on_chat" in updates:
-                br["desktop_nudge_on_chat"] = bool(updates["desktop_nudge_on_chat"])
-            if "overnight_catchup" in updates:
-                br["overnight_catchup"] = bool(updates["overnight_catchup"])
-            if "scan_api_sessions" in updates:
-                br["scan_api_sessions"] = bool(updates["scan_api_sessions"])
-            if "notify_channel" in updates:
-                ch = str(updates["notify_channel"] or "").strip().lower()
-                if ch not in VALID_CHANNELS:
-                    raise ValueError(f"Invalid notify_channel {ch!r}.")
-                br["notify_channel"] = ch
-            if "max_pushes_per_day" in updates:
-                lim = int(updates["max_pushes_per_day"])
-                if lim < 0 or lim > 100:
-                    raise ValueError("max_pushes_per_day must be between 0 and 100.")
-                br["max_pushes_per_day"] = lim
-            if "proposal_expire_days" in updates:
-                days = int(updates["proposal_expire_days"])
-                if days < 0 or days > 365:
-                    raise ValueError("proposal_expire_days must be between 0 and 365.")
-                br["proposal_expire_days"] = days
-
-        _write_plugin_entry_settings(self._home(), "hermes-lookout", _apply)
-        return {"ok": True, "message": "Lookout settings saved."}
-
-    def update_comms_rule(self, kind: str, op: str, value: str) -> dict[str, Any]:
-        k = (kind or "").strip().lower()
-        operation = (op or "").strip().lower()
-        val = (value or "").strip()
-        if k not in {"vip", "ignore", "calendar"}:
-            raise ValueError(f"Unsupported rule kind: {k!r}")
-        if operation not in {"add", "remove"}:
-            raise ValueError(f"Unsupported rule op: {operation!r}")
-        if not val:
-            raise ValueError("Rule value cannot be empty.")
-
-        def _apply(settings: dict[str, Any]) -> None:
-            if k in {"vip", "ignore"}:
-                mail = settings.setdefault("mail", {})
-                if not isinstance(mail, dict):
-                    mail = {}
-                    settings["mail"] = mail
-                field_name = "vip_senders" if k == "vip" else "ignore_senders"
-                pattern = val.lower()
-                cur = [str(x).strip().lower() for x in (mail.get(field_name) or []) if str(x).strip()]
-                if operation == "add":
-                    if pattern not in cur:
-                        cur.append(pattern)
-                else:
-                    cur = [x for x in cur if x != pattern]
-                mail[field_name] = cur
-            else:
-                cal = settings.setdefault("calendar", {})
-                if not isinstance(cal, dict):
-                    cal = {}
-                    settings["calendar"] = cal
-                cur = [str(x).strip() for x in (cal.get("calendar_ids") or ["primary"]) if str(x).strip()] or ["primary"]
-                if operation == "add":
-                    if val not in cur:
-                        cur.append(val)
-                else:
-                    cur = [x for x in cur if x != val] or ["primary"]
-                cal["calendar_ids"] = cur
-
-        _write_plugin_entry_settings(self._home(), "hermes-lookout-comms", _apply)
-        return {"ok": True, "kind": k, "op": operation, "value": val, "message": f"Updated {k} rule ({operation}: {val})."}
-
-    def update_comms_triage(
-        self,
-        *,
-        enabled: Optional[bool] = None,
-        max_per_scan: Optional[int] = None,
-    ) -> dict[str, Any]:
-        if enabled is None and max_per_scan is None:
-            raise ValueError("Provide 'enabled' and/or 'max_per_scan'.")
-        parsed_cap: Optional[int] = None
-        if max_per_scan is not None:
-            if isinstance(max_per_scan, bool):
-                raise ValueError("max_per_scan must be an integer between 1 and 20.")
-            try:
-                parsed_cap = int(max_per_scan)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("max_per_scan must be an integer between 1 and 20.") from exc
-            if parsed_cap < 1 or parsed_cap > 20:
-                raise ValueError("max_per_scan must be between 1 and 20.")
-
-        def _apply(settings: dict[str, Any]) -> None:
-            mail = settings.setdefault("mail", {})
-            if not isinstance(mail, dict):
-                mail = {}
-                settings["mail"] = mail
-            if enabled is not None:
-                mail["llm_triage"] = bool(enabled)
-            if parsed_cap is not None:
-                mail["max_llm_triage_per_scan"] = parsed_cap
-
-        updated = _write_plugin_entry_settings(self._home(), "hermes-lookout-comms", _apply)
-        mail_out = updated.get("mail") if isinstance(updated.get("mail"), dict) else {}
-        is_on = bool(mail_out.get("llm_triage", False))
-        cap_out = int(mail_out.get("max_llm_triage_per_scan", 5))
-        state_lbl = "ON (headers-only, cached)" if is_on else "OFF (0 tokens)"
-        return {
-            "ok": True,
-            "llm_triage": is_on,
-            "max_llm_triage_per_scan": cap_out,
-            "message": f"Stage 2 AI header triage is now {state_lbl} (max {cap_out}/scan).",
-        }
-
     def discover_calendars(self) -> dict[str, Any]:
         home = self._home()
-        raw_cfg = _read_yaml_config(home)
+        raw_cfg = self._read_config()
         c_set = (
             (raw_cfg.get("plugins") or {})
             .get("entries", {})
@@ -874,7 +664,7 @@ class LookoutDashboardService:
 
     def run_contact_warmup(self) -> dict[str, Any]:
         home = self._home()
-        raw_cfg = _read_yaml_config(home)
+        raw_cfg = self._read_config()
         c_set = (
             (raw_cfg.get("plugins") or {})
             .get("entries", {})
@@ -932,11 +722,6 @@ if APIRouter is not None:
         action: str
         duration: str = ""
 
-    class _CommsRuleBody(BaseModel):
-        kind: str
-        op: str
-        value: str
-
     @router.get("/overview")
     def api_overview() -> dict[str, Any]:
         return _service.get_overview()
@@ -956,35 +741,6 @@ if APIRouter is not None:
             return _service.forget_decline(decline_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-
-    @router.post("/settings")
-    def api_update_settings(body: dict[str, Any]) -> dict[str, Any]:
-        try:
-            return _service.update_settings(body)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    @router.post("/comms/rules")
-    def api_update_comms_rule(body: _CommsRuleBody) -> dict[str, Any]:
-        try:
-            return _service.update_comms_rule(body.kind, body.op, body.value)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    @router.post("/comms/triage")
-    def api_update_comms_triage(body: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=400, detail="Invalid triage payload.")
-        raw_enabled = body.get("enabled")
-        if raw_enabled is not None and not isinstance(raw_enabled, bool):
-            raise HTTPException(status_code=400, detail="'enabled' must be a boolean.")
-        try:
-            return _service.update_comms_triage(
-                enabled=raw_enabled,
-                max_per_scan=body.get("max_per_scan"),
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
 
     @router.post("/comms/calendars/discover")
     def api_discover_calendars() -> dict[str, Any]:

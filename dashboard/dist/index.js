@@ -33,15 +33,6 @@
     const [tab, setTab] = useState("inbox");
     const [inboxFilter, setInboxFilter] = useState("open");
     const [notice, setNotice] = useState(null); // { kind: 'ok'|'err', text: string }
-
-    // Inline form states
-    const [quietInput, setQuietInput] = useState("");
-    const [ttlInput, setTtlInput] = useState("7");
-    const [limitInput, setLimitInput] = useState("5");
-    const [vipInput, setVipInput] = useState("");
-    const [ignoreInput, setIgnoreInput] = useState("");
-    const [calInput, setCalInput] = useState("");
-    const [triageCapInput, setTriageCapInput] = useState("5");
     const [discoveredCals, setDiscoveredCals] = useState(null);
     const [warmupResult, setWarmupResult] = useState(null);
 
@@ -54,14 +45,6 @@
       return api("/overview")
         .then(function (res) {
           setData(res);
-          if (res && res.lookout) {
-            setQuietInput(res.lookout.quiet_hours || "off");
-            setTtlInput(String(res.lookout.proposal_expire_days ?? 7));
-            setLimitInput(String(res.lookout.max_pushes_per_day ?? 5));
-          }
-          if (res && res.comms) {
-            setTriageCapInput(String(res.comms.max_llm_triage_per_scan ?? 5));
-          }
         })
         .catch(function (err) {
           flash("Failed to load Lookout overview: " + (err && err.message ? err.message : String(err)), "err");
@@ -99,26 +82,6 @@
     function handleForgetDecline(id) {
       return runAction(function () {
         return api("/declines/" + id, { method: "DELETE" });
-      });
-    }
-
-    function handleSaveSettings(patch) {
-      return runAction(function () {
-        return postJSON("/settings", patch);
-      });
-    }
-
-    function handleCommsRule(kind, op, value) {
-      const clean = String(value || "").trim();
-      if (!clean) return;
-      return runAction(function () {
-        return postJSON("/comms/rules", { kind: kind, op: op, value: clean });
-      });
-    }
-
-    function handleCommsTriage(patch) {
-      return runAction(function () {
-        return postJSON("/comms/triage", patch);
       });
     }
 
@@ -191,23 +154,7 @@
         h(
           "div",
           { className: "hl-actions-row" },
-          h(
-            "div",
-            { className: "hl-mode-group", role: "group", "aria-label": "Operating mode" },
-            ["off", "shadow", "suggest", "full"].map(function (m) {
-              return h(
-                "button",
-                {
-                  key: m,
-                  type: "button",
-                  disabled: busy,
-                  className: "hl-mode-btn" + (lo.mode === m ? " active" : ""),
-                  onClick: function () { handleSaveSettings({ mode: m }); },
-                },
-                m
-              );
-            })
-          ),
+          h("span", { className: "hl-badge" }, "MODE: " + String(lo.mode || "shadow").toUpperCase()),
           h(
             "button",
             { type: "button", className: "hl-btn", disabled: busy || loading, onClick: refresh },
@@ -279,8 +226,8 @@
         [
           ["inbox", "Inbox (" + (counts.total_open || 0) + ")"],
           ["declines", "Declines (" + (counts.declines || 0) + ")"],
-          ["controls", "Controls & Delivery"],
-          ["comms", "Mail & Calendar Rules"],
+          ["controls", "Settings (Read-Only)"],
+          ["comms", "Mail & Calendar"],
         ].map(function (entry) {
           return h(
             "button",
@@ -388,109 +335,59 @@
             )
       ),
 
-      // TAB 3: CONTROLS & DELIVERY
+      // TAB 3: SETTINGS (READ-ONLY)
       tab === "controls" && h(
         "div",
         { className: "hl-grid-2" },
         h(
           "div",
           { className: "hl-card" },
-          h("h2", { className: "hl-section-title" }, "Delivery & Anti-Noise"),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Background Radar (read-only)"),
-            h("button", { type: "button", className: "hl-btn" + (lo.radar_enabled ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ radar_enabled: !lo.radar_enabled }); } }, lo.radar_enabled ? "ON" : "OFF")
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Active Gateway Pushes"),
-            h("button", { type: "button", className: "hl-btn" + (lo.notify_via_gateway ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ notify_via_gateway: !lo.notify_via_gateway }); } }, lo.notify_via_gateway ? "ON" : "OFF")
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "One-Tap Telegram Buttons (0 tokens)"),
-            h("button", { type: "button", className: "hl-btn" + (lo.telegram_inline_buttons ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ telegram_inline_buttons: !lo.telegram_inline_buttons }); } }, lo.telegram_inline_buttons ? "ON" : "OFF")
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Adaptive Silence (Ignore-Backoff)"),
-            h("button", { type: "button", className: "hl-btn" + (lo.adaptive_silence ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ adaptive_silence: !lo.adaptive_silence }); } }, lo.adaptive_silence ? "ON" : "OFF")
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Interactive Desktop Chat Nudge"),
-            h("button", { type: "button", className: "hl-btn" + (lo.desktop_nudge_on_chat ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ desktop_nudge_on_chat: !lo.desktop_nudge_on_chat }); } }, lo.desktop_nudge_on_chat ? "ON" : "OFF")
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Overnight Background Catch-up"),
-            h("button", { type: "button", className: "hl-btn" + (lo.overnight_catchup !== false ? " primary" : ""), disabled: busy, onClick: function () { handleSaveSettings({ overnight_catchup: lo.overnight_catchup === false }); } }, lo.overnight_catchup !== false ? "ON" : "OFF")
-          )
+          h("h2", { className: "hl-section-title" }, "Delivery & Anti-Noise (Read-Only)"),
+          [
+            ["Operating Mode", String(lo.mode || "shadow").toUpperCase()],
+            ["Background Radar (read-only)", lo.radar_enabled ? "ON" : "OFF"],
+            ["Active Gateway Pushes", lo.notify_via_gateway ? "ON" : "OFF"],
+            ["Notify Channel", lo.notify_channel || "auto"],
+            ["One-Tap Telegram Buttons (0 tokens)", lo.telegram_inline_buttons ? "ON" : "OFF"],
+            ["Adaptive Silence (Ignore-Backoff)", lo.adaptive_silence ? "ON" : "OFF"],
+            ["Interactive Desktop Chat Nudge", lo.desktop_nudge_on_chat ? "ON" : "OFF"],
+            ["Overnight Background Catch-up", lo.overnight_catchup !== false ? "ON" : "OFF"],
+          ].map(function (row) {
+            return h(
+              "div",
+              { key: row[0], className: "hl-form-row" },
+              h("span", null, row[0]),
+              h("span", { className: "hl-badge" }, row[1])
+            );
+          })
         ),
         h(
           "div",
           { className: "hl-card" },
-          h("h2", { className: "hl-section-title" }, "Quiet Hours, Channel & Housekeeping"),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Notify Channel"),
-            h(
-              "select",
-              {
-                className: "hl-input",
-                value: lo.notify_channel || "auto",
-                disabled: busy,
-                onChange: function (e) { handleSaveSettings({ notify_channel: e.target.value }); },
-              },
-              ["auto", "telegram", "desktop", "both"].map(function (c) {
-                return h("option", { key: c, value: c }, c);
-              })
-            )
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Quiet Hours (HH:MM-HH:MM or off)"),
-            h(
+          h("h2", { className: "hl-section-title" }, "Quiet Hours, Limits & How to Edit"),
+          [
+            ["Quiet Hours", lo.quiet_hours || "off"],
+            ["Inbox Auto-TTL", lo.proposal_expire_days ? String(lo.proposal_expire_days) + " days" : "off"],
+            ["Daily Push Cap", lo.max_pushes_per_day === 0 ? "unlimited" : String(lo.max_pushes_per_day ?? 5) + " / day"],
+            ["Saved Interruptions (7d)", String((lo.delivery_stats_7d && lo.delivery_stats_7d.saved_interruptions) || 0)],
+            ["Radar Sources", (lo.sources || []).join(", ") || "none"],
+          ].map(function (row) {
+            return h(
               "div",
-              { className: "hl-actions-row" },
-              h("input", { className: "hl-input", style: { width: "130px" }, value: quietInput, onChange: function (e) { setQuietInput(e.target.value); } }),
-              h("button", { type: "button", className: "hl-btn primary", disabled: busy, onClick: function () { handleSaveSettings({ quiet_hours: quietInput }); } }, "Save")
-            )
-          ),
+              { key: row[0], className: "hl-form-row" },
+              h("span", null, row[0]),
+              h("strong", null, row[1])
+            );
+          }),
           h(
             "div",
-            { className: "hl-form-row" },
-            h("span", null, "Inbox Auto-TTL (days, 0 = off)"),
-            h(
-              "div",
-              { className: "hl-actions-row" },
-              h("input", { className: "hl-input", type: "number", min: 0, max: 365, style: { width: "80px" }, value: ttlInput, onChange: function (e) { setTtlInput(e.target.value); } }),
-              h("button", { type: "button", className: "hl-btn primary", disabled: busy, onClick: function () { handleSaveSettings({ proposal_expire_days: parseInt(ttlInput, 10) || 0 }); } }, "Save")
-            )
-          ),
-          h(
-            "div",
-            { className: "hl-form-row" },
-            h("span", null, "Daily Push Cap (0 = unlimited)"),
-            h(
-              "div",
-              { className: "hl-actions-row" },
-              h("input", { className: "hl-input", type: "number", min: 0, max: 100, style: { width: "80px" }, value: limitInput, onChange: function (e) { setLimitInput(e.target.value); } }),
-              h("button", { type: "button", className: "hl-btn primary", disabled: busy, onClick: function () { handleSaveSettings({ max_pushes_per_day: parseInt(limitInput, 10) || 0 }); } }, "Save")
-            )
+            { className: "hl-card-detail", style: { marginTop: "12px" } },
+            "This dashboard never rewrites config.yaml. Change settings via Hermes Settings -> Plugins -> Hermes Lookout, or via /lookout mode, /lookout quiet, /lookout radar, /lookout notify, or natural language."
           )
         )
       ),
 
-      // TAB 4: MAIL & CALENDAR RULES
+      // TAB 4: MAIL & CALENDAR (READ-ONLY SNAPSHOT + DISCOVERY/WARMUP)
       tab === "comms" && h(
         "div",
         { className: "hl-grid-2" },
@@ -500,63 +397,21 @@
           h("h2", { className: "hl-section-title" }, "VIP Senders (always [HIGH] priority)"),
           h(
             "div",
-            { className: "hl-inline-form" },
-            h("input", {
-              className: "hl-input",
-              placeholder: "email@example.org or @domain.org",
-              value: vipInput,
-              onChange: function (e) { setVipInput(e.target.value); },
-            }),
-            h("button", {
-              type: "button",
-              className: "hl-btn primary",
-              disabled: busy || !vipInput.trim(),
-              onClick: function () { handleCommsRule("vip", "add", vipInput); setVipInput(""); },
-            }, "+ Add")
-          ),
-          h(
-            "div",
             { className: "hl-chip-list", style: { marginBottom: "14px" } },
             (comms.vip_senders || []).length === 0
               ? h("span", { className: "hl-card-detail" }, "No VIP senders yet.")
               : (comms.vip_senders || []).map(function (s) {
-                  return h(
-                    "span",
-                    { key: s, className: "hl-chip" },
-                    s,
-                    h("button", { type: "button", className: "hl-chip-x", disabled: busy, onClick: function () { handleCommsRule("vip", "remove", s); } }, "×")
-                  );
+                  return h("span", { key: s, className: "hl-chip" }, s);
                 })
           ),
           h("h2", { className: "hl-section-title" }, "Ignored Senders (always dropped)"),
-          h(
-            "div",
-            { className: "hl-inline-form" },
-            h("input", {
-              className: "hl-input",
-              placeholder: "promo@shop.example or @newsletter.org",
-              value: ignoreInput,
-              onChange: function (e) { setIgnoreInput(e.target.value); },
-            }),
-            h("button", {
-              type: "button",
-              className: "hl-btn",
-              disabled: busy || !ignoreInput.trim(),
-              onClick: function () { handleCommsRule("ignore", "add", ignoreInput); setIgnoreInput(""); },
-            }, "+ Add")
-          ),
           h(
             "div",
             { className: "hl-chip-list", style: { marginBottom: "14px" } },
             (comms.ignore_senders || []).length === 0
               ? h("span", { className: "hl-card-detail" }, "No ignored senders yet.")
               : (comms.ignore_senders || []).map(function (s) {
-                  return h(
-                    "span",
-                    { key: s, className: "hl-chip" },
-                    s,
-                    h("button", { type: "button", className: "hl-chip-x", disabled: busy, onClick: function () { handleCommsRule("ignore", "remove", s); } }, "×")
-                  );
+                  return h("span", { key: s, className: "hl-chip" }, s);
                 })
           ),
           h(
@@ -572,78 +427,55 @@
                 "div",
                 { key: c.email, className: "hl-form-row" },
                 h("span", null, (c.name ? c.name + " · " : "") + c.email + " (" + c.count + " emails)"),
-                h("button", { type: "button", className: "hl-btn primary", disabled: busy, onClick: function () { handleCommsRule("vip", "add", c.email); } }, "+ Promote VIP")
+                h("code", null, "/comms vip add " + c.email)
               );
             })
+          ),
+          h(
+            "div",
+            { className: "hl-card-detail", style: { marginTop: "12px" } },
+            "Manage rules in hermes-lookout-comms via /comms vip, /comms ignore, /comms triage, /comms calendar, or natural language (comms_rules)."
           )
         ),
         h(
           "div",
           { className: "hl-card" },
-          h("h2", { className: "hl-section-title" }, "Monitored Accounts & Google Calendars"),
+          h("h2", { className: "hl-section-title" }, "Monitored Accounts, Health & Google Calendars"),
           h("div", { className: "hl-card-detail", style: { marginBottom: "10px" } }, "Mail accounts (read-only): " + (comms.mail_accounts || ["default"]).join(", ") + " · IMAP IDLE: " + (comms.realtime_idle ? "on" : "off")),
           h(
             "div",
-            { className: "hl-form-row", style: { marginBottom: "6px" } },
-            h("span", null, "Stage 2 AI Header Triage (opt-in, From+Subject only)"),
-            h("button", {
-              type: "button",
-              className: "hl-btn" + (comms.llm_triage ? " primary" : ""),
-              disabled: busy,
-              onClick: function () { handleCommsTriage({ enabled: !comms.llm_triage }); },
-            }, comms.llm_triage ? "ON (cached)" : "OFF (0 tokens)")
-          ),
-          h(
-            "div",
             { className: "hl-form-row", style: { marginBottom: "8px" } },
-            h("span", { className: "hl-card-detail" }, "Max uncached calls/scan (cached: " + String(comms.triage_cache_count || 0) + ")"),
+            h("span", null, "Stage 2 AI Header Triage (From+Subject only)"),
             h(
-              "div",
-              { className: "hl-actions-row" },
-              h("input", {
-                className: "hl-input",
-                type: "number",
-                min: 1,
-                max: 20,
-                style: { width: "70px" },
-                value: triageCapInput,
-                onChange: function (e) { setTriageCapInput(e.target.value); },
-              }),
-              h("button", {
-                type: "button",
-                className: "hl-btn",
-                disabled: busy,
-                onClick: function () { handleCommsTriage({ max_per_scan: parseInt(triageCapInput, 10) || 5 }); },
-              }, "Save")
+              "span",
+              { className: "hl-badge" },
+              comms.llm_triage
+                ? "ON (max " + String(comms.max_llm_triage_per_scan || 5) + "/scan · cached " + String(comms.triage_cache_count || 0) + ")"
+                : "OFF (0 tokens)"
             )
           ),
-          h("div", { className: "hl-card-detail", style: { marginBottom: "14px" } }, "Runs only on ambiguous unread human emails (never bodies, never bulk/promo). Pin a dedicated model via auxiliary.lookout_mail_triage."),
-          h(
+          (comms.source_health || []).length > 0 && h(
             "div",
-            { className: "hl-inline-form" },
-            h("input", {
-              className: "hl-input",
-              placeholder: "primary or shared@group.calendar.google.com",
-              value: calInput,
-              onChange: function (e) { setCalInput(e.target.value); },
-            }),
-            h("button", {
-              type: "button",
-              className: "hl-btn primary",
-              disabled: busy || !calInput.trim(),
-              onClick: function () { handleCommsRule("calendar", "add", calInput); setCalInput(""); },
-            }, "+ Add")
+            { style: { marginBottom: "12px" } },
+            (comms.source_health || []).map(function (sh) {
+              return h(
+                "div",
+                { key: sh.source, className: "hl-form-row" },
+                h("span", null, "Source: " + sh.source),
+                h(
+                  "span",
+                  { className: "hl-badge" + (sh.degraded ? " high" : " ok") },
+                  sh.degraded ? "degraded (" + String(sh.consecutive_failures) + "×)" : "ok"
+                )
+              );
+            })
           ),
+          h("div", { className: "hl-card-detail", style: { marginBottom: "10px" } }, "Active calendars (read-only):"),
           h(
             "div",
             { className: "hl-chip-list", style: { marginBottom: "14px" } },
             (comms.calendar_ids || ["primary"]).map(function (cid) {
-              return h(
-                "span",
-                { key: cid, className: "hl-chip" },
-                cid,
-                cid !== "primary" && h("button", { type: "button", className: "hl-chip-x", disabled: busy, onClick: function () { handleCommsRule("calendar", "remove", cid); } }, "×")
-              );
+              return h("span", { key: cid, className: "hl-chip" }, cid);
             })
           ),
           h("button", { type: "button", className: "hl-btn", disabled: busy, onClick: handleDiscoverCalendars }, "🔍 Discover Google Calendars (Read-Only GET)"),
@@ -655,7 +487,7 @@
                 "div",
                 { key: c.id, className: "hl-form-row" },
                 h("span", null, c.summary + (c.active ? " (active)" : "")),
-                !c.active && h("button", { type: "button", className: "hl-btn primary", disabled: busy, onClick: function () { handleCommsRule("calendar", "add", c.id); } }, "+ Add")
+                !c.active && h("code", null, "/comms calendar add " + c.id)
               );
             })
           )

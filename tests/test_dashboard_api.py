@@ -61,6 +61,36 @@ class TestLookoutDashboardApi(unittest.TestCase):
             "            - '@school.example'\n",
             encoding="utf-8",
         )
+        self.sample_cfg = {
+            "model": {"default": "local-test-model"},
+            "plugins": {
+                "enabled": ["hermes-lookout", "hermes-lookout-comms"],
+                "entries": {
+                    "hermes-lookout": {
+                        "allow_gateway_injection": True,
+                        "settings": {
+                            "mode": "suggest",
+                            "background_radar": {
+                                "enabled": True,
+                                "notify_via_gateway": True,
+                                "notify_channel": "both",
+                                "max_pushes_per_day": 20,
+                            },
+                        },
+                    },
+                    "hermes-lookout-comms": {
+                        "settings": {
+                            "mode": "active",
+                            "mail": {
+                                "account": "personal",
+                                "realtime_idle": True,
+                                "vip_senders": ["@school.example"],
+                            },
+                        },
+                    },
+                },
+            },
+        }
         self.now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
         self.store = ProactiveStore(data_dir=self.home / "plugin-data" / "hermes-lookout")
 
@@ -111,12 +141,12 @@ class TestLookoutDashboardApi(unittest.TestCase):
         svc = dash_api.LookoutDashboardService(
             home_provider=lambda: self.home,
             now_provider=lambda: self.now,
+            config_provider=lambda: self.sample_cfg,
         )
         ov = svc.get_overview()
         self.assertTrue(ov["ok"])
-        if dash_api.yaml is not None:
-            self.assertEqual(ov["lookout"]["mode"], "suggest")
-            self.assertEqual(ov["comms"]["vip_senders"], ["@school.example"])
+        self.assertEqual(ov["lookout"]["mode"], "suggest")
+        self.assertEqual(ov["comms"]["vip_senders"], ["@school.example"])
         self.assertEqual(ov["lookout"]["pushes_today"], 1)
         self.assertEqual(ov["lookout"]["unanswered_pushes"], 1)
         self.assertEqual(ov["counts"]["open"], 2)
@@ -146,76 +176,45 @@ class TestLookoutDashboardApi(unittest.TestCase):
         with self.assertRaises(LookupError):
             svc.proposal_action(99999, "dismiss")
 
-    def test_settings_and_comms_rules_preserve_foreign_config_and_soul(self):
-        if dash_api.yaml is None:
-            self.skipTest("PyYAML not installed in local test interpreter")
+    def test_dashboard_never_rewrites_config_yaml_or_imports_yaml(self):
+        # Dashboard API must never import PyYAML or expose config.yaml mutation helpers/routes
+        self.assertFalse(hasattr(dash_api, "yaml"))
+        self.assertFalse(hasattr(dash_api.LookoutDashboardService, "update_settings"))
+        self.assertFalse(hasattr(dash_api.LookoutDashboardService, "update_comms_rule"))
+        self.assertFalse(hasattr(dash_api.LookoutDashboardService, "update_comms_triage"))
+        if dash_api.router is not None:
+            route_paths = {getattr(r, "path", "") for r in dash_api.router.routes}
+            self.assertNotIn("/settings", route_paths)
+            self.assertNotIn("/comms/rules", route_paths)
+            self.assertNotIn("/comms/triage", route_paths)
 
         soul_before = hashlib.sha256((self.home / "SOUL.md").read_bytes()).hexdigest()
+        cfg_before = hashlib.sha256((self.home / "config.yaml").read_bytes()).hexdigest()
+
+        now_ts = int(self.now.timestamp())
+        pid = self.store.upsert_proposal(
+            fingerprint="ro-cfg-p1",
+            source="mail",
+            title="Check invoice",
+            reason="Unread mail",
+            suggested_action="Review",
+            now_ts=now_ts,
+        )
+        assert pid is not None
+
         svc = dash_api.LookoutDashboardService(
             home_provider=lambda: self.home,
             now_provider=lambda: self.now,
+            config_provider=lambda: self.sample_cfg,
         )
-
-        # Update Lookout settings
-        svc.update_settings({
-            "mode": "full",
-            "quiet_hours": "23:00-07:00",
-            "proposal_expire_days": 14,
-            "adaptive_silence": False,
-            "telegram_inline_buttons": False,
-            "notify_channel": "telegram",
-            "max_pushes_per_day": 12,
-        })
         ov = svc.get_overview()
-        self.assertEqual(ov["lookout"]["mode"], "full")
-        self.assertEqual(ov["lookout"]["quiet_hours"], "23:00-07:00")
-        self.assertEqual(ov["lookout"]["proposal_expire_days"], 14)
-        self.assertFalse(ov["lookout"]["adaptive_silence"])
-        self.assertFalse(ov["lookout"]["telegram_inline_buttons"])
-        self.assertEqual(ov["lookout"]["notify_channel"], "telegram")
-        self.assertEqual(ov["lookout"]["max_pushes_per_day"], 12)
+        self.assertEqual(ov["lookout"]["mode"], "suggest")
+        self.assertEqual(ov["lookout"]["max_pushes_per_day"], 20)
+        self.assertEqual(ov["comms"]["mode"], "active")
+        self.assertTrue(svc.proposal_action(pid, "decline")["ok"])
 
-        # Invalid settings rejected cleanly
-        with self.assertRaises(ValueError):
-            svc.update_settings({"mode": "destroy"})
-        with self.assertRaises(ValueError):
-            svc.update_settings({"quiet_hours": "99:99-00:00"})
-
-        # Update Comms VIP, Ignore & Calendar rules
-        svc.update_comms_rule("vip", "add", "doctor@clinic.example")
-        svc.update_comms_rule("ignore", "add", "@promo.example")
-        svc.update_comms_rule("calendar", "add", "family@group.calendar.google.com")
-        ov2 = svc.get_overview()
-        self.assertIn("doctor@clinic.example", ov2["comms"]["vip_senders"])
-        self.assertIn("@promo.example", ov2["comms"]["ignore_senders"])
-        self.assertIn("family@group.calendar.google.com", ov2["comms"]["calendar_ids"])
-
-        svc.update_comms_rule("vip", "remove", "doctor@clinic.example")
-        svc.update_comms_rule("calendar", "remove", "family@group.calendar.google.com")
-        ov3 = svc.get_overview()
-        self.assertNotIn("doctor@clinic.example", ov3["comms"]["vip_senders"])
-        self.assertEqual(ov3["comms"]["calendar_ids"], ["primary"])
-
-        # Toggle Stage 2 opt-in AI header triage & per-scan cap
-        self.assertFalse(ov3["comms"]["llm_triage"])
-        res_tr = svc.update_comms_triage(enabled=True, max_per_scan=8)
-        self.assertTrue(res_tr["ok"])
-        self.assertTrue(res_tr["llm_triage"])
-        self.assertEqual(res_tr["max_llm_triage_per_scan"], 8)
-        ov4 = svc.get_overview()
-        self.assertTrue(ov4["comms"]["llm_triage"])
-        self.assertEqual(ov4["comms"]["max_llm_triage_per_scan"], 8)
-        with self.assertRaises(ValueError):
-            svc.update_comms_triage(max_per_scan=0)
-        with self.assertRaises(ValueError):
-            svc.update_comms_triage(max_per_scan=99)
-        svc.update_comms_triage(enabled=False)
-        self.assertFalse(svc.get_overview()["comms"]["llm_triage"])
-
-        # Foreign config keys & SOUL.md untouched!
-        raw_after = dash_api.yaml.safe_load((self.home / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(raw_after["model"]["default"], "local-test-model")
-        self.assertTrue(raw_after["plugins"]["entries"]["hermes-lookout"]["allow_gateway_injection"])
+        # Both config.yaml and SOUL.md stay 100% byte-for-byte untouched!
+        self.assertEqual(hashlib.sha256((self.home / "config.yaml").read_bytes()).hexdigest(), cfg_before)
         self.assertEqual(hashlib.sha256((self.home / "SOUL.md").read_bytes()).hexdigest(), soul_before)
 
     def test_readonly_calendar_discovery_and_warmup_delegate_without_reading_token_files(self):
@@ -232,6 +231,7 @@ class TestLookoutDashboardApi(unittest.TestCase):
         svc = dash_api.LookoutDashboardService(
             home_provider=lambda: self.home,
             now_provider=lambda: self.now,
+            config_provider=lambda: self.sample_cfg,
             calendar_discover_fn=_fake_discover,
             warmup_fn=lambda _h, _s: ([{"email": "coach@club.example", "name": "Coach", "count": 4}], 50, "himalaya", None),
         )

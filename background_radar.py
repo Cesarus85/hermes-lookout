@@ -492,6 +492,19 @@ class BackgroundRadar:
             return 0, ""
         return self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
 
+    @staticmethod
+    def _sanitize_event_text(raw: Any, *, max_len: int) -> str:
+        """Collapse control characters/whitespace and bound length for event-bus fields."""
+        if raw is None:
+            return ""
+        cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(raw))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > max_len:
+            if max_len <= 1:
+                return cleaned[:max_len]
+            cleaned = cleaned[: max_len - 1].rstrip() + "…"
+        return cleaned
+
     def ingest_external_finding(
         self,
         payload: Mapping[str, Any],
@@ -500,21 +513,28 @@ class BackgroundRadar:
     ) -> Optional[int]:
         """Ingest a read-only finding emitted by a companion plugin (e.g. ``hermes-lookout-comms``).
 
-        Runs through the exact same decline filter, semantic dedup, inbox storage,
-        and quiet-hours/cap-bounded delivery path as built-in radar sources.
+        Sanitizes control characters/whitespace and bounds field lengths before storing or
+        surfacing to chat context, then runs through the exact same decline filter, semantic
+        dedup, inbox storage, and quiet-hours/cap-bounded delivery path as built-in radar sources.
         """
         cfg = self._get_config()
         if cfg.is_off or not isinstance(payload, Mapping):
             return None
-        title = str(payload.get("title") or "").strip()
-        reason = str(payload.get("reason") or "").strip()
+        title = self._sanitize_event_text(payload.get("title"), max_len=160)
+        reason = self._sanitize_event_text(payload.get("reason"), max_len=240)
         if not title or not reason:
             return None
 
-        source = str(payload.get("source") or "external").strip()[:64]
-        suggested_action = str(payload.get("suggested_action") or "Review in chat or decline.").strip()
-        match_text = str(payload.get("match_text") or f"{title} {reason}").strip()
-        fp = str(payload.get("fingerprint") or "").strip() or fingerprint_text(
+        source = self._sanitize_event_text(payload.get("source") or "external", max_len=64) or "external"
+        suggested_action = (
+            self._sanitize_event_text(payload.get("suggested_action"), max_len=240)
+            or "Review in chat or decline."
+        )
+        match_text = (
+            self._sanitize_event_text(payload.get("match_text"), max_len=400)
+            or f"{title} {reason}"[:400]
+        )
+        fp = self._sanitize_event_text(payload.get("fingerprint"), max_len=128) or fingerprint_text(
             f"ext:{source}:{title}:{reason}", strip_numbers=True
         )
 
@@ -591,7 +611,7 @@ class BackgroundRadar:
         now_ts = int(self._now_provider().timestamp())
         resolved = self._store.resolve_proposals_by_fingerprints(fps, now_ts=now_ts)
         if resolved and cfg.is_shadow:
-            reason = str(payload.get("reason") or "external_resolve").strip()
+            reason = self._sanitize_event_text(payload.get("reason") or "external_resolve", max_len=120) or "external_resolve"
             self._store.log_shadow_event(
                 kind="external_resolve_shadow",
                 summary=f"Auto-resolved {resolved} open proposal(s) ({reason})",

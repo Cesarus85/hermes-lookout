@@ -24,16 +24,16 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 
 ## Zero-Residue & Safety Guarantees
 
-- **Never modifies your core profile files:** `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, and unrelated keys in `config.yaml` remain byte-for-byte untouched.
+- **Never modifies your core profile files:** `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, and unrelated keys in `config.yaml` remain byte-for-byte untouched. Plugin settings are stored only under `plugins.entries.hermes-lookout.settings` via Hermes's own config writer (`ctx.set_config` from `/lookout` or Desktop **Settings → Plugins**); the Web Dashboard & Desktop API never rewrites `config.yaml` directly and never modifies sibling plugin settings.
 - **In-memory hooks, tools & prompt sections:** All runtime hooks, tools, slash commands, and system-prompt additions vanish immediately when you run `hermes plugins disable hermes-lookout`.
 - **Isolated storage:** All persistent plugin data lives exclusively in `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and is completely wiped by `hermes lookout teardown --purge`.
-- **Pure Python standard library:** Zero `pip` dependencies. Passes `hermes plugins validate` with `security scan — safe` and `no core override`.
+- **Pure Python standard library:** Zero `pip` dependencies (no `PyYAML`, no third-party packages; Dashboard config reads use Hermes's public `hermes_cli.config.load_config_readonly()`). Passes `hermes plugins validate` with `security scan — safe` and `no core override`.
 - **Safe default (`shadow` mode):** Installing and enabling the plugin changes **nothing** in your chats or cron deliveries until you explicitly switch to `suggest` or `full`.
 - **Streaming-safe & voice-safe:** Never sets `hold_stream=True` on interactive chats and stays 100% passive on `api_server`/voice/CarPlay surfaces.
 
 ---
 
-## Features Explained (`v1.1.0`)
+## Features Explained (`v1.2.0`)
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:
@@ -55,7 +55,7 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
 - **`markdown_tasks`:** Reads Markdown/Obsidian task vaults read-only (with auto-discovery for `family-brain/config.json`) to surface overdue tasks, upcoming deadlines without reminders, and tight schedule clashes.
 - **`mcp_sources` *(optional)*:** Runs only explicitly allowlisted, code-enforced read-only MCP tools (blocks mutating verbs).
 - **Multi-Profile Escalation Funnel (`/lookout funnel add <profile>`):** Optionally aggregates open radar findings from sibling Hermes profiles (e.g. `work`, `ops`) strictly read-only (`?mode=ro`) into one central inbox — never writing to peer profiles.
-- **Companion Event-Bus (`hermes-lookout-comms:finding` & `:resolve`):** Automatically ingests Email & Calendar findings from [`hermes-lookout-comms`](https://github.com/Cesarus85/hermes-lookout-comms) through the exact same decline filter, date-aware deduplication, quiet hours, snooze, adaptive silence, and delivery pipeline.
+- **Companion Event-Bus (`hermes-lookout-comms:finding` & `:resolve`):** Automatically ingests Email & Calendar findings from [`hermes-lookout-comms`](https://github.com/Cesarus85/hermes-lookout-comms) (sanitizing control characters/whitespace and capping field lengths before storage or chat context) through the exact same decline filter, date-aware deduplication, quiet hours, snooze, adaptive silence, and delivery pipeline.
 
 ### 3. Natural-Language Control, Adaptive Silence & Self-Cleaning Inbox
 - **Natural-Language Agent Tool (`lookout_inbox`):** No need to memorize slash commands — just say *"Show my Lookout inbox"*, *"Snooze #12 until tomorrow"*, *"Decline proposal 5"*, or *"Set quiet hours to 23:00-07:00"* in normal chat. Strictly bounded to local `plugin-data/` and plugin config.
@@ -63,7 +63,7 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
   - Deterministic 0-token priority classification (`high`: VIP mail, Mail↔Calendar clash, failed/stalled cron; `normal`: actionable mail, upcoming event, overdue task; `low`: chat follow-up cue).
   - If previous pushes go unanswered, non-high pushes automatically back off (`30m → 2h → 4h`) until you reply in chat — keeping Lookout calm when you're busy, while `high` priority alerts still come through promptly.
 - **Hermes Web Dashboard & Native Desktop Triage Panel (`dashboard/` + `desktop/plugin.js`, zero build step):**
-  - **Web Dashboard (`hermes dashboard`):** Adds a native **Lookout** sidebar tab (`/lookout`) with live mode switcher, summary metrics, 1-click Inbox triage (**Accept**, **2h**, **Evening**, **Tomorrow**, **Done**, **Decline**), Remembered Declines cleanup, live Controls (Quiet Hours, Auto-TTL, Adaptive Silence, Telegram Buttons, Channel & Daily Cap), and Mail & Calendar rules (VIP/Ignore editors, 1-click opt-in Stage 2 AI Header Triage toggle & per-scan cap, read-only Google Calendar Discovery, and read-only VIP Contact Warmup).
+  - **Web Dashboard (`hermes dashboard`):** Adds a native **Lookout** sidebar tab (`/lookout`) with summary metrics, 1-click Inbox triage (**Accept**, **2h**, **Evening**, **Tomorrow**, **Done**, **Decline**), Remembered Declines cleanup, a read-only Settings & Mail/Calendar overview (including 7-day saved interruptions and companion `source_health`), plus read-only Google Calendar Discovery and read-only VIP Contact Warmup. Never rewrites `config.yaml` — edit settings via `/lookout`, `/comms`, `comms_rules`, or **Settings → Plugins**.
   - **Native Desktop App (`hermes desktop`):** Ships as a unified package (`desktop/plugin.js` via `@hermes/plugin-sdk`) adding a **Lookout** sidebar route, a compact status-bar counter chip (`Lookout · N`), and a `⌘K` Command Palette shortcut (*"Open Hermes Lookout"*) backed by the exact same isolated `/api/plugins/hermes-lookout/` routes.
 - **One-Tap Telegram Inline Action Buttons (`/lookout notify buttons on|off`, default `on`):**
   - Sends a crisp **0-token** HTML alert card directly to Telegram with 5 inline buttons underneath, uses Hermes's native scoped callback API (`pattern=r"^lookout:"`, zero interference with core buttons), enforces fail-closed owner verification, resets Adaptive Silence on tap, updates the card cleanly in place (even after a gateway restart), and falls back automatically to standard text briefs on non-Telegram platforms or when disabled.
@@ -102,14 +102,14 @@ Guards agent-backed cron runs from spamming your chat:
 ## Quick Installation
 
 ```bash
-# Core Lookout plugin only
-hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout/main/hermes-pack.yaml
+# Install from the official Hermes Plugin Catalog
+hermes plugins install hermes-lookout
 
-# Complete Pack (Lookout + Read-Only Email & Calendar with realtime IMAP IDLE)
+# Or install the Complete Pack (Lookout + Read-Only Email & Calendar) with pinned SHAs
 hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout-comms/main/hermes-pack-comms.yaml
 
-# Install into a specific Hermes profile:
-hermes --profile <profile-name> plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout/main/hermes-pack.yaml
+# Or install into a specific Hermes profile:
+hermes --profile <profile-name> plugins install hermes-lookout
 ```
 
 ### Quick Start in Chat
@@ -170,8 +170,8 @@ hermes lookout mode suggest
 
 | Surface | Scope & Guarantees |
 | --- | --- |
-| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout` (plus `hermes-lookout-comms` rules via Dashboard UI) inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, or `auth.json`. |
-| **Local files read (read-only)** | `cron/jobs.json`, `state.db` (`?mode=ro`), optional Markdown task vaults, optional sibling profile `ledger.db` (`?mode=ro`), and optional `hermes-lookout-comms/comms.db` (`?mode=ro`). Never reads `.env`, `auth.json`, keychains, or third-party token files directly. |
+| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout.settings` via Hermes's own config writer (`ctx.set_config` / `config_schema`). The dashboard API never writes `config.yaml` and never modifies sibling plugins. Never mutates `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, or `auth.json`. |
+| **Local files read (read-only)** | `cron/jobs.json`, `state.db` (`?mode=ro`), optional Markdown task vaults, optional sibling profile `ledger.db` (`?mode=ro`), optional `hermes-lookout-comms/comms.db` (`?mode=ro`), and active config via Hermes's public `hermes_cli.config.load_config_readonly()`. Never reads `.env`, `auth.json`, keychains, or third-party token files directly. |
 | **External network calls** | None during core scanning/gating. Optional Telegram inline cards use your already-configured Hermes Telegram adapter; optional Dashboard Google Calendar discovery delegates to `hermes-lookout-comms` via Hermes's managed `oauth:` grant (`credentialed_provider_request`). |
 | **Safe default** | Starts in `shadow` mode (0 user-facing messages, 0 background LLM tokens). Cleanly removable via `hermes lookout teardown --purge`. |
 

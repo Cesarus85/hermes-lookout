@@ -98,6 +98,9 @@ def _snapshot_tree(root: Path) -> dict[str, str]:
     for path in sorted(root.rglob("*")):
         if path.is_file():
             rel = str(path.relative_to(root))
+            # Hermes core's own load_config() creates internal config backups under backups/config/
+            if rel.startswith("backups/config/"):
+                continue
             result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return result
 
