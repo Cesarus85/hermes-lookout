@@ -402,6 +402,19 @@ _DECLINE_BOILERPLATE_WORDS = frozenset({
     "wichtiger", "überfällige", "überfälliger", "fehlgeschlagener",
     "abgleich", "check", "soon", "bald", "without", "ohne", "possible",
     "schedule", "conflict", "overlap", "tight", "buffer", "low", "yield",
+    # Calendar/invitation template words, months, weekdays & timezones (never distinctive decline topics)
+    "einladung", "invitation", "aktualisierte", "geänderte", "updated",
+    "wöchentlich", "monatlich", "täglich", "weekly", "monthly", "daily",
+    "deutet", "deinem", "deinen", "hin", "von", "bis", "uhr",
+    "mez", "mesz", "cet", "cest", "utc", "gmt", "est", "edt", "pst", "pdt",
+    "jan", "januar", "january", "feb", "februar", "february", "mär", "märz",
+    "mar", "march", "apr", "april", "mai", "may", "jun", "juni", "june",
+    "jul", "juli", "july", "aug", "august", "sep", "sept", "september",
+    "okt", "oktober", "oct", "october", "nov", "november", "dez", "dezember",
+    "dec", "december",
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun", "die", "mit", "don", "fre", "sam", "son",
+    "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
 })
 
 _DECLINE_BOILERPLATE_PHRASES = (

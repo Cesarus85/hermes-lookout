@@ -133,6 +133,31 @@ class TestV121LogicAudit(unittest.TestCase):
             )
         )
 
+        # Declining one email from a family member in December (MEZ) MUST NOT block unrelated
+        # emails from the SAME sender in December (MEZ)!
+        self._record_decline_simple(
+            fp="d15-same-sender",
+            summary="Mail ↔ Kalender Abgleich: Kinderschutzbund Verkauf",
+            prompt_text=(
+                "mail kalender abgleich kinderschutzbund verkauf "
+                "sibylle maier <sibylle@example.de> abgesagt 12 dez mez termin änderung"
+            ),
+            now_ts=self.now_ts - 86400,
+        )
+        same_sender_match = self.store.find_matching_decline(
+            fingerprint=fingerprint_text("Weihnachtsfeier Schuetzen"),
+            prompt_text=(
+                "unread mail Sibylle Maier <sibylle@example.de> "
+                "Aktualisierte Einladung: Weihnachtsfeier Schützen - So 13. Dez. 2026 14:00 - 17:00 (MEZ) (Stefan Maier)"
+            ),
+            summary_text="Important Mail: Aktualisierte Einladung: Weihnachtsfeier Schützen - So 13. Dez. 2026 14:00 - 17:00 (MEZ)",
+            now_ts=self.now_ts,
+        )
+        self.assertIsNone(
+            same_sender_match,
+            f"Unrelated email from same sender was falsely blocked by D#15: {same_sender_match}",
+        )
+
     def test_decline_boilerplate_stripping_and_date_conflict_and_anchors(self) -> None:
         cleaned = strip_proposal_boilerplate(
             "Important Mail: Re: Invoice 123 (via imap, left unread) — Unread email from Bob <bob@gmail.com>"

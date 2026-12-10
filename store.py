@@ -350,13 +350,15 @@ class ProactiveStore:
             row_prompt_raw = str(row["prompt_norm"] or "")
             if (
                 cand_dates[0]
-                and row_summary_raw
+                and (row_summary_raw or row_prompt_raw)
                 and (
                     _EVENT_DATED_DECLINE_RE.search(summary_text or prompt_text)
-                    or _EVENT_DATED_DECLINE_RE.search(row_summary_raw)
+                    or _EVENT_DATED_DECLINE_RE.search(row_summary_raw or row_prompt_raw)
                 )
             ):
-                row_dates = extract_canonical_date_markers(row_summary_raw)
+                row_dates = extract_canonical_date_markers(row_summary_raw or row_prompt_raw)
+                if not row_dates[0] and row_prompt_raw:
+                    row_dates = extract_canonical_date_markers(row_prompt_raw)
                 if date_markers_conflict(cand_dates, row_dates):
                     continue
             row_summary_core = strip_proposal_boilerplate(row_summary_raw)
@@ -380,6 +382,13 @@ class ProactiveStore:
             if candidate_anchors and row_anchors and (candidate_anchors & row_anchors):
                 if len(cand_all_toks & row_all_toks) >= 1:
                     return dict(row)
+            # If both sides have concrete topic summaries with ZERO overlapping topic tokens,
+            # do not let the loose 4-token prompt fallback match purely on shared sender/metadata words.
+            summaries_disjoint = bool(
+                cand_summary_toks
+                and row_summary_toks
+                and not (cand_summary_toks & row_summary_toks)
+            )
             if cand_prompt_core and row_prompt_core:
                 if text_similarity(cand_prompt_core, row_prompt_core) >= similarity_threshold:
                     return dict(row)
@@ -387,8 +396,8 @@ class ProactiveStore:
                 denom = min(len(cand_prompt_toks), len(row_prompt_toks))
                 if denom >= 3 and (len(cand_prompt_toks & row_prompt_toks) / denom) >= 0.68:
                     return dict(row)
-                # Many shared rare topic tokens (strictly excluding plugin/transport boilerplate)
-                if len(cand_prompt_toks & row_all_toks) >= 4:
+                # Many shared rare topic tokens (excluding boilerplate and disjoint titled topics)
+                if not summaries_disjoint and len(cand_prompt_toks & row_all_toks) >= 4:
                     return dict(row)
         return None
 
