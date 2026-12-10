@@ -131,6 +131,15 @@
       return h("div", { className: "hl-page" }, h("div", { className: "hl-empty" }, "Loading Hermes Lookout…"));
     }
 
+    if (!data) {
+      return h(
+        "div",
+        { className: "hl-page" },
+        notice && h("div", { className: "hl-banner err" }, notice.text),
+        h("button", { type: "button", className: "hl-btn", onClick: refresh }, "↻ Retry")
+      );
+    }
+
     const lo = (data && data.lookout) || {};
     const counts = (data && data.counts) || {};
     const inbox = (data && data.inbox) || { open: [], snoozed: [], history: [] };
@@ -450,7 +459,7 @@
               "span",
               { className: "hl-badge" },
               comms.llm_triage
-                ? "ON (max " + String(comms.max_llm_triage_per_scan || 5) + "/scan · cached " + String(comms.triage_cache_count || 0) + ")"
+                ? "ON (max " + String(comms.max_llm_triage_per_scan ?? 5) + "/scan · cached " + String(comms.triage_cache_count || 0) + ")"
                 : "OFF (0 tokens)"
             )
           ),

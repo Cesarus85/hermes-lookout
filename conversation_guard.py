@@ -8,10 +8,12 @@ All behaviour is strictly gated by ``ProactiveConfig.mode`` and never mutates
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import threading
 import time
@@ -20,8 +22,10 @@ from typing import Any, Callable, Mapping, Optional
 from .config import PASSIVE_SURFACES, ProactiveConfig
 from .normalize import (
     canonicalize_schedule,
+    date_markers_conflict,
     detect_dangling_schedule_announcement,
     detect_phantom_schedule_claim,
+    extract_canonical_date_markers,
     fingerprint_text,
     format_preview_snippet,
     normalize_text,
@@ -118,6 +122,8 @@ class ConversationGuard:
         if not cfg.is_active or not cfg.conversation_guard.enabled or not cfg.conversation_guard.inject_guidance:
             return ""
         if self._in_cron_provider() or self._delegated_child_provider():
+            return ""
+        if session_info.get("parent_session_id"):
             return ""
         if not self._is_interactive_surface(session_info):
             return ""
@@ -259,8 +265,8 @@ class ConversationGuard:
                     ),
                 }
 
-        # 2. Decline memory check
-        if cfg.conversation_guard.decline_veto:
+        # 2. Decline memory check (only block creating new jobs; edits to existing jobs stay allowed)
+        if cfg.conversation_guard.decline_veto and action == "create":
             declined = self._store.find_matching_decline(
                 fingerprint=fp,
                 prompt_text=material_text,
@@ -379,7 +385,7 @@ class ConversationGuard:
                 return
             proposal = PendingProposal(
                 fingerprint=fingerprint_text(desc, strip_numbers=True),
-                target_key=str(kwargs.get("surface") or "*").lower(),
+                target_key="*",
                 schedule_norm="",
                 prompt_norm=normalize_text(desc, strip_numbers=True),
                 summary=desc[:120],
@@ -452,7 +458,7 @@ class ConversationGuard:
             return
 
         parsed = _safe_json_dict(result_str)
-        if parsed is not None and parsed.get("success") is False:
+        if parsed is not None and (parsed.get("success") is False or parsed.get("proposed") is True):
             return
 
         with self._lock:
@@ -484,6 +490,7 @@ class ConversationGuard:
         *,
         response_text: str,
         session_id: str = "",
+        task_id: str = "",
         platform: str = "",
     ) -> Optional[str]:
         cfg = self._get_config()
@@ -496,7 +503,7 @@ class ConversationGuard:
 
         mutated = False
         with self._lock:
-            for key in filter(None, (session_id, "__default__")):
+            for key in filter(None, (session_id, task_id, "__default__")):
                 tracker = self._turns.get(key)
                 if tracker is not None and (tracker.cron_mutated or tracker.external_reminder_mutated):
                     mutated = True
@@ -504,6 +511,8 @@ class ConversationGuard:
             # Clear turn tracker after inspecting the finished turn
             if session_id:
                 self._turns.pop(session_id, None)
+            if task_id:
+                self._turns.pop(task_id, None)
             self._turns.pop("__default__", None)
 
         if mutated:
@@ -565,20 +574,34 @@ class ConversationGuard:
         schedule_norm: str,
         threshold: float,
     ) -> Optional[dict[str, Any]]:
-        jobs = read_cron_jobs_snapshot(self._hermes_home_provider())
+        hermes_home = self._hermes_home_provider()
+        jobs = read_cron_jobs_snapshot(hermes_home)
         candidate_text = f"{name}\n{prompt}".strip()
-        candidate_script = Path(script).name.lower() if script else ""
+        candidate_dates = extract_canonical_date_markers(candidate_text)
+        candidate_script = _normalize_script_cmd(script, hermes_home=hermes_home)
         for job in jobs:
+            if _is_completed_job(job):
+                continue
             existing_name = str(job.get("name") or "")
             existing_prompt = str(job.get("prompt") or "")
-            existing_script = Path(str(job.get("script") or "")).name.lower() if job.get("script") else ""
+            existing_script = _normalize_script_cmd(str(job.get("script") or ""), hermes_home=hermes_home)
             existing_sched = canonicalize_schedule(job.get("schedule"))
             existing_text = f"{existing_name}\n{existing_prompt}".strip()
 
-            if name and existing_name and normalize_text(name) == normalize_text(existing_name):
-                return job
+            if name and existing_name:
+                name_exact = normalize_text(name, strip_numbers=False)
+                exist_exact = normalize_text(existing_name, strip_numbers=False)
+                if name_exact == exist_exact:
+                    return job
+                # Explicitly numbered sibling jobs (e.g. "Report 1" vs "Report 2") are distinct jobs
+                if normalize_text(name, strip_numbers=True) == normalize_text(existing_name, strip_numbers=True):
+                    continue
             if candidate_script and existing_script and candidate_script == existing_script:
                 return job
+            if candidate_dates[0] and existing_text:
+                existing_dates = extract_canonical_date_markers(existing_text)
+                if date_markers_conflict(candidate_dates, existing_dates):
+                    continue
             if prompt and existing_prompt:
                 sim = text_similarity(prompt, existing_prompt)
                 if sim >= threshold:
@@ -608,12 +631,58 @@ def _default_hermes_home() -> Path:
 def detect_native_schedule_cards() -> bool:
     """Return True if Hermes core already ships PR #158289 native schedule cards.
 
-    Inspects ``sys.modules`` only so the plugin never imports private core modules.
+    Checks ``approval.gate`` / ``tools.cronjob_consent`` (PR #158289) as well as legacy
+    ``tools.approval`` without importing private core modules.
     """
-    approval_mod = sys.modules.get("tools.approval")
-    if approval_mod is None:
-        return False
-    return callable(getattr(approval_mod, "schedule_card_skip_reason", None))
+    for mod_name in ("approval.gate", "tools.approval"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and callable(getattr(mod, "schedule_card_skip_reason", None)):
+            return True
+    if "tools.cronjob_consent" in sys.modules:
+        return True
+    try:
+        if importlib.util.find_spec("tools.cronjob_consent") is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _normalize_script_cmd(raw: str, *, hermes_home: Optional[Path] = None) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    candidate = _extract_script_candidate_path(text)
+    if candidate:
+        p = Path(candidate).expanduser()
+        if hermes_home is not None and not p.is_absolute():
+            for base in (hermes_home, hermes_home / "scripts"):
+                resolved = base / p
+                if resolved.is_file():
+                    try:
+                        return str(resolved.resolve()).lower()
+                    except OSError:
+                        return str(resolved).lower()
+        if p.is_absolute() and p.is_file():
+            try:
+                return str(p.resolve()).lower()
+            except OSError:
+                pass
+        return str(p).lower()
+    return " ".join(text.split()).lower()
+
+
+def _is_completed_job(job: Mapping[str, Any]) -> bool:
+    state = str(job.get("state") or "").strip().lower()
+    if state in {"completed", "expired", "retired", "deleted"}:
+        return True
+    repeat = job.get("repeat")
+    if isinstance(repeat, Mapping):
+        times = repeat.get("times")
+        completed = repeat.get("completed")
+        if isinstance(times, int) and isinstance(completed, int) and times > 0 and completed >= times:
+            return True
+    return False
 
 
 def _safe_json_dict(raw: str) -> Optional[dict[str, Any]]:
@@ -702,7 +771,12 @@ def _extract_script_candidate_path(raw: str) -> Optional[str]:
     text = (raw or "").strip()
     if not text or _SHELL_META_RE.search(text):
         return None
-    parts = text.split()
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = text.split()
+    if not parts:
+        return None
     if len(parts) == 1:
         tok = parts[0].strip("'\"")
         if tok.startswith(("/", "~/", "./", "../")) or tok.lower().endswith(_SCRIPT_EXTENSIONS):

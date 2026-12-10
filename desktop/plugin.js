@@ -52,6 +52,7 @@ function createLookoutComponents(ctx) {
 
   function LookoutDesktopPage() {
     const [data, setData] = useState(null)
+    const [loadErr, setLoadErr] = useState('')
     const [loading, setLoading] = useState(true)
     const [busy, setBusy] = useState(false)
     const [tab, setTab] = useState('inbox')
@@ -67,13 +68,16 @@ function createLookoutComponents(ctx) {
 
     const refresh = useCallback(() => {
       setLoading(true)
+      setLoadErr('')
       return ctx
         .rest('/overview')
         .then((res) => {
           setData(res)
         })
         .catch((err) => {
-          notify(`Failed to load Lookout: ${err?.message || err}`, 'error')
+          const msg = `Failed to load Lookout: ${err?.message || err}`
+          setLoadErr(msg)
+          notify(msg, 'error')
         })
         .finally(() => setLoading(false))
     }, [notify])
@@ -147,6 +151,21 @@ function createLookoutComponents(ctx) {
       return jsx('div', {
         className: 'p-6 text-sm text-(--ui-text-tertiary)',
         children: 'Loading Hermes Lookout…',
+      })
+    }
+
+    if (!data) {
+      return jsxs('div', {
+        className: 'flex flex-col items-start gap-3 p-6 text-sm',
+        children: [
+          jsx('div', { className: 'text-red-400', children: loadErr || 'Could not load Hermes Lookout overview.' }),
+          jsx('button', {
+            type: 'button',
+            className: 'rounded-md border border-(--ui-border) px-2.5 py-1 text-xs font-medium',
+            onClick: refresh,
+            children: 'Retry',
+          }),
+        ],
       })
     }
 
@@ -333,6 +352,8 @@ function createLookoutComponents(ctx) {
                                 jsx('span', { className: 'rounded bg-(--ui-bg-hover) px-1.5 py-0.5 text-[10px]', children: it.source }),
                                 it.is_snoozed &&
                                   jsx('span', { className: 'text-amber-400', children: `Snoozed until ${it.snooze_until}` }),
+                                it.state !== 'open' &&
+                                  jsx('span', { className: 'rounded bg-(--ui-bg-hover) px-1.5 py-0.5 text-[10px] uppercase', children: it.state }),
                                 jsx('span', { children: it.created_at }),
                               ],
                             }),
@@ -548,7 +569,7 @@ function createLookoutComponents(ctx) {
                       jsx('span', {
                         className: 'rounded border border-(--ui-border) px-2 py-0.5 font-medium',
                         children: comms.llm_triage
-                          ? `ON (max ${comms.max_llm_triage_per_scan || 5}/scan · cached ${comms.triage_cache_count || 0})`
+                          ? `ON (max ${comms.max_llm_triage_per_scan ?? 5}/scan · cached ${comms.triage_cache_count || 0})`
                           : 'OFF (0 tokens)',
                       }),
                     ],

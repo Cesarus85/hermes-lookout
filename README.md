@@ -33,7 +33,7 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 
 ---
 
-## Features Explained (`v1.2.0`)
+## Features Explained (`v1.2.1`)
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:

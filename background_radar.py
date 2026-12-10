@@ -154,6 +154,8 @@ class ParsedMarkdownTask:
     has_reminder: bool
     notify: bool
     assignees: tuple[str, ...]
+    date_only: bool = False
+    rel_key: str = ""
 
 
 class BackgroundRadar:
@@ -186,6 +188,7 @@ class BackgroundRadar:
         self._origin_resolver = origin_resolver or resolve_home_channel_origin
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
         self._lock = threading.RLock()
+        self._push_lock = threading.Lock()
         self._last_desktop_session_id: str = ""
         self._last_desktop_seen_mono: float = 0.0
 
@@ -258,7 +261,7 @@ class BackgroundRadar:
             return None
         if rcfg.notify_channel == "telegram":
             return None
-        if (user_message or "").strip().lower().startswith(("/lookout", "/proact", "/comms")):
+        if _coerce_user_message_text(user_message).lower().startswith(("/lookout", "/proact", "/comms")):
             return None
 
         now_ts = int(self._now_provider().timestamp())
@@ -285,7 +288,7 @@ class BackgroundRadar:
         plat = (platform or "").strip().lower()
         if plat in PASSIVE_SURFACES:
             return None
-        msg_clean = (user_message or "").strip()
+        msg_clean = _coerce_user_message_text(user_message)
         if not msg_clean or msg_clean.startswith("[hermes-lookout"):
             return None
         if msg_clean.lower().startswith(("/lookout", "/proact", "/comms")):
@@ -380,7 +383,10 @@ class BackgroundRadar:
                 origin_plat = ""
                 if isinstance(job.get("origin"), Mapping):
                     origin_plat = str(job["origin"].get("platform") or "").strip().lower()
-                job_plat = origin_plat if deliver_raw == "origin" else deliver_raw
+                deliver_plat = deliver_raw.split(":", 1)[0]
+                if deliver_plat == "all":
+                    continue
+                job_plat = origin_plat if deliver_plat == "origin" else deliver_plat
                 # Surface silent local runs, held deliveries, or cross-device completions
                 if is_silent_deliver:
                     tag = "silent"
@@ -392,10 +398,10 @@ class BackgroundRadar:
                     continue
 
             finished_jobs.append((run_ts, jid, name, tag))
-            new_seen[jid] = run_ts
 
         finished_jobs.sort(key=lambda item: item[0], reverse=True)
         finished_jobs = finished_jobs[:4]
+        new_seen = {jid: run_ts for run_ts, jid, _name, _tag in finished_jobs}
 
         waiting_open: list[dict[str, Any]] = []
         if not skip_waiting_proposals:
@@ -487,10 +493,11 @@ class BackgroundRadar:
             return 0, ""
         now_dt = self._now_provider()
         now_ts = int(now_dt.timestamp())
+        pushed = (0, "")
+        if cfg.is_active and cfg.background_radar.notify_via_gateway:
+            pushed = self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
         self.cleanup_expired_proposals(now_ts=now_ts)
-        if not cfg.is_active or not cfg.background_radar.notify_via_gateway:
-            return 0, ""
-        return self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+        return pushed
 
     @staticmethod
     def _sanitize_event_text(raw: Any, *, max_len: int) -> str:
@@ -711,13 +718,13 @@ class BackgroundRadar:
                     errors.append(err)
             elif source == "markdown_tasks":
                 scanned.append("markdown_tasks")
-                found, md_errors = self._scan_markdown_tasks(
+                found, md_errors, md_truncated = self._scan_markdown_tasks(
                     cfg=cfg,
                     now_dt=now_dt,
                 )
                 candidates.extend(found)
                 errors.extend(md_errors)
-                if not md_errors and self.discover_vault_paths(cfg):
+                if not md_errors and not md_truncated and self.discover_vault_paths(cfg):
                     clean_source_fps["markdown_tasks"] = {c.fingerprint for c in found}
             elif source == "mcp_sources":
                 scanned.append("mcp_sources")
@@ -727,17 +734,14 @@ class BackgroundRadar:
 
         if radar_cfg.aggregate_profiles:
             scanned.append("peer_profiles")
-            peer_found, peer_errors = self._scan_peer_profiles(
+            peer_found, peer_errors, clean_peer_sources = self._scan_peer_profiles(
                 home=home,
                 peers=radar_cfg.aggregate_profiles,
             )
             candidates.extend(peer_found)
             errors.extend(peer_errors)
-            err_blob = " ".join(peer_errors)
-            for peer in radar_cfg.aggregate_profiles:
-                if f"peer:{peer}" not in err_blob and self.resolve_peer_ledger_path(peer, home=home) is not None:
-                    src_name = f"peer:{peer}"
-                    clean_source_fps[src_name] = {c.fingerprint for c in peer_found if c.source == src_name}
+            for src_name in clean_peer_sources:
+                clean_source_fps[src_name] = {c.fingerprint for c in peer_found if c.source == src_name}
 
         created_ids: list[int] = []
         skipped_declined = 0
@@ -821,6 +825,16 @@ class BackgroundRadar:
         now_dt: datetime,
         now_ts: int,
     ) -> tuple[int, str]:
+        with self._push_lock:
+            return self._maybe_push_unnotified_locked(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+
+    def _maybe_push_unnotified_locked(
+        self,
+        *,
+        cfg: ProactiveConfig,
+        now_dt: datetime,
+        now_ts: int,
+    ) -> tuple[int, str]:
         radar_cfg = cfg.background_radar
         if not cfg.is_active or not radar_cfg.notify_via_gateway:
             return 0, ""
@@ -844,6 +858,7 @@ class BackgroundRadar:
         # Adaptive silence: back off non-high pushes when earlier pushes went unanswered.
         # During the cooldown window, ONLY high-priority items bypass and push immediately;
         # normal/low items remain queued until cooldown expires or the user replies.
+        high_bypass = False
         if radar_cfg.adaptive_silence:
             unanswered, last_push_ts = self._store.get_adaptive_push_state()
             cooldown_s = adaptive_cooldown_seconds(unanswered)
@@ -852,42 +867,37 @@ class BackgroundRadar:
                 if not high_only:
                     return 0, f"deferred (adaptive silence: {unanswered} unanswered, cooldown {cooldown_s // 60}m)"
                 pending = high_only
+                high_bypass = True
 
-        brief = _format_proactive_brief(pending)
-        ids = [int(p["id"]) for p in pending]
         channel = radar_cfg.notify_channel
 
-        # Desktop-only mode: never push to Telegram and never rely on blind `inject_message`
-        # into stale `local-*` session IDs (which can return True without rendering in the
-        # active Desktop tab). Leave `desktop_shown_at` NULL so the verified on-chat Desktop
-        # nudge (`on_pre_llm_call_desktop_nudge`) delivers reliably in whichever tab the user
-        # actually chats in next.
         if channel == "desktop":
             return 0, "queued for next desktop chat"
 
-        # Auto / Telegram / Both: push to configured messaging home channel (e.g. Telegram).
-        # Note: in `both` mode, `record_radar_push` sets `notified_at` (for Telegram) while
-        # intentionally leaving `desktop_shown_at` NULL so the on-chat Desktop nudge ALSO
-        # surfaces the finding once inside the Hermes Desktop app.
         origin = self.resolve_notify_target(cfg)
         if origin is None:
             return 0, "no home channel configured"
 
-        # Fast path: 0-token native Telegram card with one-tap inline action buttons.
+        # Fast path: 0-token native Telegram card with one-tap inline action buttons (max 5/card).
         used_inline_card = False
+        sent_pending = pending
         if (
             str(origin.get("platform") or "").lower() == "telegram"
             and radar_cfg.telegram_inline_buttons
             and self._telegram_card_sender is not None
         ):
+            card_batch = pending[:5]
             try:
-                used_inline_card = bool(self._telegram_card_sender(str(origin.get("chat_id") or ""), pending))
+                used_inline_card = bool(self._telegram_card_sender(str(origin.get("chat_id") or ""), card_batch))
+                if used_inline_card:
+                    sent_pending = card_batch
             except Exception:
                 used_inline_card = False
 
         if not used_inline_card:
             if self._inject_origin_provider is None:
                 return 0, "no gateway injector"
+            brief = _format_proactive_brief(sent_pending)
             ok = False
             try:
                 ok = bool(self._inject_origin_provider(brief, origin))
@@ -896,8 +906,14 @@ class BackgroundRadar:
             if not ok:
                 return 0, "gateway injection refused (check allow_gateway_injection: true)"
 
+        ids = [int(p["id"]) for p in sent_pending]
         target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
-        self._store.record_radar_push(target_key=target_key, proposal_ids=ids, now_ts=now_ts)
+        self._store.record_radar_push(
+            target_key=target_key,
+            proposal_ids=ids,
+            now_ts=now_ts,
+            escalate_backoff=not high_bypass,
+        )
         via_suffix = " (inline buttons)" if used_inline_card else ""
         if channel == "both":
             return len(ids), f"pushed to {origin.get('platform')}{via_suffix} + queued for next desktop chat"
@@ -1122,9 +1138,10 @@ class BackgroundRadar:
         *,
         home: Path,
         peers: tuple[str, ...],
-    ) -> tuple[list[CandidateProposal], list[str]]:
+    ) -> tuple[list[CandidateProposal], list[str], set[str]]:
         results: list[CandidateProposal] = []
         errors: list[str] = []
+        clean_sources: set[str] = set()
         for peer in peers:
             label = Path(peer).name if Path(peer).is_absolute() else peer
             db_path = self.resolve_peer_ledger_path(peer, home=home)
@@ -1135,23 +1152,29 @@ class BackgroundRadar:
             if err:
                 errors.append(f"peer_profiles({label}): {err}")
                 continue
+            src_name = f"peer:{label}"
+            clean_sources.add(src_name)
             for row in rows:
                 orig_title = str(row.get("title") or "").strip()
                 orig_reason = str(row.get("reason") or "").strip()
                 orig_fp = str(row.get("fingerprint") or "").strip() or fingerprint_text(orig_title, strip_numbers=True)
                 orig_src = str(row.get("source") or "radar").strip()
                 orig_action = str(row.get("suggested_action") or "Review in the peer profile.").strip()
+                orig_prio = str(row.get("priority") or "normal").strip().lower()
+                if orig_prio not in {"high", "normal", "low"}:
+                    orig_prio = "normal"
                 if not orig_title:
                     continue
                 results.append(CandidateProposal(
-                    fingerprint=f"peer:{label}:{orig_fp}",
-                    source=f"peer:{label}",
+                    fingerprint=fingerprint_text(f"peer:{label}:{orig_fp}", strip_numbers=False),
+                    source=src_name,
                     title=f"[{label}] {orig_title}",
                     reason=f"From profile `{label}` ({orig_src}): {orig_reason}",
                     suggested_action=orig_action,
                     match_text=f"{label} {orig_title} {orig_reason}",
+                    priority=orig_prio,
                 ))
-        return results, errors
+        return results, errors, clean_sources
 
     # ── Source 2: recent_sessions (read-only SQLite ?mode=ro, 0 tokens) ──
 
@@ -1177,13 +1200,18 @@ class BackgroundRadar:
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            s_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            ts_filter = "COALESCE(m.timestamp, s.started_at) >= ?" if "timestamp" in m_cols else "s.started_at >= ?"
+            parent_filter = "AND s.parent_session_id IS NULL" if "parent_session_id" in s_cols else ""
             cur = conn.execute(
-                """
+                f"""
                 SELECT m.id, s.id, COALESCE(s.source, ''), m.content
                 FROM messages m
                 JOIN sessions s ON s.id = m.session_id
                 WHERE m.role = 'user'
-                  AND s.started_at >= ?
+                  AND {ts_filter}
+                  {parent_filter}
                   AND m.content IS NOT NULL
                   AND length(trim(m.content)) >= 18
                 ORDER BY m.id DESC
@@ -1227,7 +1255,7 @@ class BackgroundRadar:
             if src_low in PASSIVE_SURFACES and not (include_api_sessions and is_api):
                 continue
             text = strip_quoted_and_forwarded_text(content).strip()
-            if len(text) < 18 or text.startswith("/"):
+            if len(text) < 18 or text.startswith("/") or text.startswith("[hermes-lookout"):
                 continue
             if any(p.search(text) for p in _OPTOUT_PATTERNS):
                 continue
@@ -1267,10 +1295,10 @@ class BackgroundRadar:
         *,
         cfg: ProactiveConfig,
         now_dt: datetime,
-    ) -> tuple[list[CandidateProposal], list[str]]:
+    ) -> tuple[list[CandidateProposal], list[str], bool]:
         vaults = self.discover_vault_paths(cfg)
         if not vaults:
-            return [], []
+            return [], [], False
 
         radar_cfg = cfg.background_radar
         assignees_filter = set(radar_cfg.assignee_filter)
@@ -1278,16 +1306,22 @@ class BackgroundRadar:
         errors: list[str] = []
 
         scanned_files = 0
+        truncated = False
         for vault in vaults:
             try:
                 for path in sorted(vault.rglob("*.md")):
                     if scanned_files >= _MAX_VAULT_FILES:
+                        truncated = True
                         break
-                    rel_parts = path.relative_to(vault).parts
-                    if any(part.startswith(".") for part in rel_parts):
+                    rel_path = path.relative_to(vault)
+                    if any(part.startswith(".") for part in rel_path.parts):
                         continue
                     scanned_files += 1
-                    parsed = _parse_markdown_task_file(path, default_tz=now_dt.tzinfo or timezone.utc)
+                    parsed = _parse_markdown_task_file(
+                        path,
+                        default_tz=now_dt.tzinfo or timezone.utc,
+                        rel_key=f"{vault.name}/{rel_path.as_posix()}",
+                    )
                     if parsed is None:
                         continue
                     if parsed.status not in _ACTIVE_TASK_STATUSES:
@@ -1307,9 +1341,12 @@ class BackgroundRadar:
         for t in tasks:
             if t.due is None:
                 continue
-            due_str = t.due.astimezone(now_dt.tzinfo).strftime("%Y-%m-%d %H:%M")
-            if overdue_floor <= t.due < now_dt:
-                fp = fingerprint_text(f"md_overdue:{t.path.name}:{t.due.date().isoformat()}", strip_numbers=False)
+            due_local = t.due.astimezone(now_dt.tzinfo)
+            due_str = due_local.strftime("%Y-%m-%d") if t.date_only else due_local.strftime("%Y-%m-%d %H:%M")
+            effective_due = due_local.replace(hour=23, minute=59, second=59) if t.date_only else t.due
+            key_id = t.rel_key or t.path.name
+            if overdue_floor <= effective_due < now_dt:
+                fp = fingerprint_text(f"md_overdue:{key_id}:{due_local.date().isoformat()}", strip_numbers=False)
                 results.append(CandidateProposal(
                     fingerprint=fp,
                     source="markdown_tasks",
@@ -1318,10 +1355,11 @@ class BackgroundRadar:
                     suggested_action="Mark it as done in chat or reschedule a new due date.",
                     match_text=f"overdue task {t.title} {t.path.name}",
                 ))
-            elif now_dt <= t.due <= upcoming_horizon:
-                timed_upcoming.append(t)
+            elif now_dt <= effective_due <= upcoming_horizon:
+                if not t.date_only:
+                    timed_upcoming.append(t)
                 if not t.has_reminder or not t.notify:
-                    fp = fingerprint_text(f"md_noremind:{t.path.name}:{t.due.date().isoformat()}", strip_numbers=False)
+                    fp = fingerprint_text(f"md_noremind:{key_id}:{due_local.date().isoformat()}", strip_numbers=False)
                     results.append(CandidateProposal(
                         fingerprint=fp,
                         source="markdown_tasks",
@@ -1338,13 +1376,15 @@ class BackgroundRadar:
             a = timed_upcoming[idx]
             b = timed_upcoming[idx + 1]
             assert a.due is not None and b.due is not None
+            a_local = a.due.astimezone(now_dt.tzinfo)
+            b_local = b.due.astimezone(now_dt.tzinfo)
             diff = b.due - a.due
-            if timedelta(0) <= diff <= clash_delta and a.due.date() == b.due.date():
+            if timedelta(0) <= diff <= clash_delta and a_local.date() == b_local.date():
                 mins = int(diff.total_seconds() // 60)
-                t_a = a.due.astimezone(now_dt.tzinfo).strftime("%Y-%m-%d %H:%M")
-                t_b = b.due.astimezone(now_dt.tzinfo).strftime("%H:%M")
-                pair_key = "|".join(sorted([a.path.name, b.path.name]))
-                fp = fingerprint_text(f"md_clash:{pair_key}:{a.due.date().isoformat()}", strip_numbers=False)
+                t_a = a_local.strftime("%Y-%m-%d %H:%M")
+                t_b = b_local.strftime("%H:%M")
+                pair_key = "|".join(sorted([a.rel_key or a.path.name, b.rel_key or b.path.name]))
+                fp = fingerprint_text(f"md_clash:{pair_key}:{a_local.date().isoformat()}", strip_numbers=False)
                 results.append(CandidateProposal(
                     fingerprint=fp,
                     source="markdown_tasks",
@@ -1354,7 +1394,7 @@ class BackgroundRadar:
                     match_text=f"clash conflict {a.title} {b.title}",
                 ))
 
-        return results, errors
+        return results, errors, truncated
 
     # ── Source 4: optional read-only MCP allowlist ────────────────────────
 
@@ -1545,7 +1585,7 @@ def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _parse_markdown_task_file(path: Path, *, default_tz: Any) -> Optional[ParsedMarkdownTask]:
+def _parse_markdown_task_file(path: Path, *, default_tz: Any, rel_key: str = "") -> Optional[ParsedMarkdownTask]:
     """Parse minimal YAML frontmatter from a Markdown file using Python stdlib only."""
     try:
         raw = path.read_text(encoding="utf-8", errors="ignore")[:4096]
@@ -1583,7 +1623,9 @@ def _parse_markdown_task_file(path: Path, *, default_tz: Any) -> Optional[Parsed
     if not status:
         return None
     title = str(fields.get("title") or path.stem).strip()
-    due = _parse_iso_datetime(fields.get("due"), default_tz=default_tz)
+    raw_due = fields.get("due")
+    due = _parse_iso_datetime(raw_due, default_tz=default_tz)
+    date_only = bool(isinstance(raw_due, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_due.strip()))
     remind_val = fields.get("remind_at")
     has_reminder = bool(isinstance(remind_val, str) and remind_val.strip() and remind_val.strip().lower() != "null")
     notify_raw = str(fields.get("notify", "true")).strip().lower()
@@ -1593,7 +1635,15 @@ def _parse_markdown_task_file(path: Path, *, default_tz: Any) -> Optional[Parsed
     if isinstance(raw_assignees, list):
         assignees = tuple(str(a).strip().lower() for a in raw_assignees if str(a).strip())
     elif isinstance(raw_assignees, str) and raw_assignees.strip():
-        assignees = (raw_assignees.strip().lower(),)
+        txt = raw_assignees.strip()
+        if txt.startswith("[") and txt.endswith("]"):
+            assignees = tuple(
+                part.strip().strip("'\"").lower()
+                for part in txt[1:-1].split(",")
+                if part.strip().strip("'\"")
+            )
+        else:
+            assignees = (txt.lower(),)
     else:
         assignees = ()
 
@@ -1605,6 +1655,8 @@ def _parse_markdown_task_file(path: Path, *, default_tz: Any) -> Optional[Parsed
         has_reminder=has_reminder,
         notify=notify,
         assignees=assignees,
+        date_only=date_only,
+        rel_key=rel_key,
     )
 
 
@@ -1655,8 +1707,30 @@ def _was_handled_in_turn(
     return False
 
 
+def _coerce_user_message_text(user_message: Any) -> str:
+    """Extract clean plain text from string or multimodal list-of-blocks user messages."""
+    if isinstance(user_message, str):
+        return user_message.strip()
+    if isinstance(user_message, (list, tuple)):
+        chunks: list[str] = []
+        for item in user_message:
+            if isinstance(item, str) and item.strip():
+                chunks.append(item.strip())
+            elif isinstance(item, Mapping):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    chunks.append(txt.strip())
+        return " ".join(chunks).strip()
+    return ""
+
+
 def _is_covered_by_existing_job(text: str, jobs: list[dict[str, Any]], *, threshold: float) -> bool:
     for job in jobs:
+        if not job.get("enabled", True):
+            continue
+        state = str(job.get("state") or "").strip().lower()
+        if state in {"completed", "expired", "retired", "deleted"}:
+            continue
         job_text = f"{job.get('name') or ''} {job.get('prompt') or ''} {job.get('script') or ''}".strip()
         if not job_text:
             continue
@@ -1701,9 +1775,11 @@ def _read_peer_open_proposals_ro(db_path: Path, *, limit: int = 20) -> tuple[lis
     except sqlite3.Error as exc:
         return [], str(exc)
     try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
+        prio_expr = "priority" if "priority" in cols else "'normal' AS priority"
         rows = conn.execute(
-            """
-            SELECT id, fingerprint, source, title, reason, suggested_action, created_at
+            f"""
+            SELECT id, fingerprint, source, title, reason, suggested_action, {prio_expr}, created_at
             FROM proposals
             WHERE state = 'open'
             ORDER BY created_at DESC

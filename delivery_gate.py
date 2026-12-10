@@ -47,6 +47,7 @@ class DeliveryGate:
         self._tool_error_provider = tool_error_provider
         self._hermes_home_provider = hermes_home_provider or _default_hermes_home
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
+        self._shadow_streaks: dict[str, tuple[str, int]] = {}
 
     def transform_cron_output(
         self,
@@ -78,6 +79,7 @@ class DeliveryGate:
 
         if is_silent_response(response_text):
             if not cfg.is_shadow:
+                self._store.reset_repeat_streak(job_id)
                 target_key = self._resolve_target_key(job_id=job_id, fallback_platform=platform)
                 if not (cfg.delivery_gate.bypass_oneshots and self._is_oneshot_job(job_id)):
                     self._store.record_delivery_suppression(
@@ -88,6 +90,8 @@ class DeliveryGate:
                         reason="self_silent",
                         now_ts=int(self._now_provider().timestamp()),
                     )
+            else:
+                self._shadow_streaks.pop(job_id, None)
             return None
 
         # Hard fail-open bypasses: never suppress failures or turns with observed tool errors.
@@ -106,12 +110,16 @@ class DeliveryGate:
         modified = False
 
         # ── Step 1: Repeat suppression (skipped for one-shot jobs) ────────
+        repeat_notice = ""
         if not is_oneshot:
             fp = fingerprint_text(response_text, strip_numbers=gate_cfg.ignore_numbers_in_repeats)
             if cfg.is_shadow:
-                # Inspect current streak without mutating in shadow mode.
-                current = next((r for r in self._store.list_repeat_streaks() if r["job_id"] == job_id), None)
-                projected = (int(current["streak_count"]) + 1) if (current and current["last_fingerprint"] == fp) else 1
+                prev_fp, prev_cnt = self._shadow_streaks.get(job_id, ("", 0))
+                if prev_fp != fp:
+                    current = next((r for r in self._store.list_repeat_streaks() if r["job_id"] == job_id), None)
+                    prev_cnt = int(current["streak_count"]) if (current and current["last_fingerprint"] == fp) else 0
+                projected = prev_cnt + 1
+                self._shadow_streaks[job_id] = (fp, projected)
                 if projected >= gate_cfg.repeat_threshold:
                     self._store.log_shadow_event(
                         kind="repeat_guard_shadow",
@@ -141,11 +149,11 @@ class DeliveryGate:
                     )
                     return "[SILENT]"
                 if should_notify:
-                    output = (
-                        f"{output}\n\n"
+                    repeat_notice = (
                         f"— *hermes-lookout:* `{job_name}` returned the same result {streak}× in a row. "
                         f"Further identical updates will be muted (`hermes cron pause {job_id}`)."
                     )
+                    output = f"{output}\n\n{repeat_notice}"
                     modified = True
 
         # ── Step 2: Quiet hours & per-target daily budget ─────────────────
@@ -157,7 +165,7 @@ class DeliveryGate:
             target_key=target_key,
             job_id=job_id,
             job_name=job_name,
-            body=response_text,
+            body=output if repeat_notice else response_text,
             daily_cap=gate_cfg.daily_cap_per_target,
             is_quiet=is_quiet,
             max_hold_hours=gate_cfg.max_hold_hours,
@@ -194,14 +202,25 @@ class DeliveryGate:
 
     def _resolve_target_key(self, *, job_id: str, fallback_platform: str) -> str:
         try:
-            platforms = self._delivery_platforms_provider(None)
+            platforms = self._delivery_platforms_provider(job_id)
         except Exception:
             platforms = None
         if platforms:
             cleaned = sorted({str(p).strip().lower() for p in platforms if str(p).strip()})
             if cleaned:
                 return ",".join(cleaned)
-        if fallback_platform:
+        # Resolve target from read-only cron/jobs.json when PluginContext has no delivery helper.
+        for job in read_cron_jobs_snapshot(self._hermes_home_provider()):
+            if str(job.get("id") or "") == job_id:
+                deliver = str(job.get("deliver") or "").strip().lower()
+                if deliver in {"", "origin"}:
+                    origin = job.get("origin")
+                    if isinstance(origin, dict) and str(origin.get("platform") or "").strip():
+                        return str(origin["platform"]).strip().lower()
+                elif deliver:
+                    return deliver.split(":", 1)[0]
+                break
+        if fallback_platform and fallback_platform.strip().lower() != "cron":
             return fallback_platform.strip().lower()
         return f"default:{job_id}"
 

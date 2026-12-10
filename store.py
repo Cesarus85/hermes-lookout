@@ -20,17 +20,27 @@ from typing import Any, Iterable, Optional, Sequence
 
 from .normalize import (
     date_markers_conflict,
+    decline_topic_tokens,
     extract_canonical_date_markers,
     extract_entity_anchors,
     meaningful_tokens,
     normalize_text,
     shared_meaningful_token_count,
+    strip_proposal_boilerplate,
     text_similarity,
     token_overlap_score,
 )
 
 PLUGIN_STORAGE_NAME = "hermes-lookout"
 DB_FILENAME = "ledger.db"
+
+_EVENT_DATED_DECLINE_RE = re.compile(
+    r"(?:\b(?:upcoming\s+event|schedule\s+overlap|tight\s+schedule|mail\s*↔\s*calendar|"
+    r"einladung|invitation|termin|meeting|appointment|workshop|training|konferenz|"
+    r"conference|flug|flight|arzt|zahnarzt|dentist|interview|prüfung|exam|elternabend)\b"
+    r"|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*uhr\b)",
+    re.IGNORECASE,
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS declines (
@@ -228,6 +238,9 @@ class ProactiveStore:
                 conn.execute("ALTER TABLE proposals ADD COLUMN snooze_until INTEGER")
             if "priority" not in cols:
                 conn.execute("ALTER TABLE proposals ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
+            dec_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(declines)").fetchall()}
+            if "reason" not in dec_cols:
+                conn.execute("ALTER TABLE declines ADD COLUMN reason TEXT NOT NULL DEFAULT 'user_denied'")
             _chmod_safe(db_file, 0o600)
             self._conn = conn
             self._active_dir = target_dir
@@ -319,44 +332,63 @@ class ProactiveStore:
                 (now,),
             ).fetchall()
 
-        candidate_anchors = extract_entity_anchors(f"{summary_text} {prompt_text}")
+        cand_summary_core = strip_proposal_boilerplate(summary_text)
+        cand_prompt_core = strip_proposal_boilerplate(prompt_text)
+        cand_summary_toks = decline_topic_tokens(summary_text)
+        cand_prompt_toks = decline_topic_tokens(prompt_text)
+        cand_all_toks = cand_summary_toks | cand_prompt_toks
+        cand_dates = extract_canonical_date_markers(summary_text or prompt_text)
+        candidate_anchors = extract_entity_anchors(f"{cand_summary_core} {cand_prompt_core}")
         for row in rows:
             # Match same target or wildcard/unspecified target.
             row_target = row["target_key"]
             if target_key and row_target and target_key != row_target and "*" not in {target_key, row_target}:
                 continue
-            if row["fingerprint"] == fingerprint:
+            if row["fingerprint"] == fingerprint or row["fingerprint"] == fingerprint[:64]:
                 return dict(row)
-            if summary_text and row["summary"]:
-                cand_summary_core = _strip_proposal_prefix(summary_text)
-                row_summary_core = _strip_proposal_prefix(str(row["summary"]))
+            row_summary_raw = str(row["summary"] or "")
+            row_prompt_raw = str(row["prompt_norm"] or "")
+            if (
+                cand_dates[0]
+                and row_summary_raw
+                and (
+                    _EVENT_DATED_DECLINE_RE.search(summary_text or prompt_text)
+                    or _EVENT_DATED_DECLINE_RE.search(row_summary_raw)
+                )
+            ):
+                row_dates = extract_canonical_date_markers(row_summary_raw)
+                if date_markers_conflict(cand_dates, row_dates):
+                    continue
+            row_summary_core = strip_proposal_boilerplate(row_summary_raw)
+            row_prompt_core = strip_proposal_boilerplate(row_prompt_raw)
+            row_summary_toks = decline_topic_tokens(row_summary_raw)
+            row_prompt_toks = decline_topic_tokens(row_prompt_raw)
+            row_all_toks = row_summary_toks | row_prompt_toks
+
+            if cand_summary_core and row_summary_core:
                 if text_similarity(cand_summary_core, row_summary_core) >= similarity_threshold:
                     return dict(row)
                 # Catch short 2-word declined topics re-proposed with extra words or swapped order
                 # (e.g. declined "Termin Zahnarzt" vs new "Zahnarzt Termin Erinnerung"), while never
-                # colliding distinct topics like "Termin Autohaus".
-                cand_core_toks = meaningful_tokens(cand_summary_core)
-                row_core_toks = meaningful_tokens(row_summary_core)
-                if min(len(cand_core_toks), len(row_core_toks)) >= 2 and (
-                    cand_core_toks <= row_core_toks or row_core_toks <= cand_core_toks
+                # colliding distinct topics like "Termin Autohaus" or mail/transport boilerplate.
+                if min(len(cand_summary_toks), len(row_summary_toks)) >= 2 and (
+                    cand_summary_toks <= row_summary_toks or row_summary_toks <= cand_summary_toks
                 ):
                     return dict(row)
-            row_combined = f"{row['summary']} {row['prompt_norm']}"
-            # High-specificity anchor match (e.g. #158538 or hermes-agent) + at least 1 shared topic token
-            row_anchors = extract_entity_anchors(row_combined)
+            # High-specificity anchor match (e.g. #158538, hermes-agent, depot-check) + at least 1 shared topic token
+            row_anchors = extract_entity_anchors(f"{row_summary_core} {row_prompt_core}")
             if candidate_anchors and row_anchors and (candidate_anchors & row_anchors):
-                if shared_meaningful_token_count(f"{summary_text} {prompt_text}", row_combined) >= 2:
+                if len(cand_all_toks & row_all_toks) >= 1:
                     return dict(row)
-            if norm_prompt and row["prompt_norm"]:
-                cand_p_core = _strip_proposal_prefix(prompt_text)
-                row_p_core = _strip_proposal_prefix(str(row["prompt_norm"]))
-                if text_similarity(cand_p_core, row_p_core) >= similarity_threshold:
+            if cand_prompt_core and row_prompt_core:
+                if text_similarity(cand_prompt_core, row_prompt_core) >= similarity_threshold:
                     return dict(row)
-                # Length-invariant overlap catches a short re-proposal matching a verbose declined prompt
-                if token_overlap_score(cand_p_core, row_p_core) >= 0.68:
+                # Length-invariant overlap strictly over boilerplate-free topic tokens
+                denom = min(len(cand_prompt_toks), len(row_prompt_toks))
+                if denom >= 3 and (len(cand_prompt_toks & row_prompt_toks) / denom) >= 0.68:
                     return dict(row)
-                # Many shared rare topic tokens (e.g. github + issue + hermes + agent + kommentar)
-                if shared_meaningful_token_count(cand_p_core, _strip_proposal_prefix(row_combined)) >= 4:
+                # Many shared rare topic tokens (strictly excluding plugin/transport boilerplate)
+                if len(cand_prompt_toks & row_all_toks) >= 4:
                     return dict(row)
         return None
 
@@ -501,24 +533,6 @@ class ProactiveStore:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
-                expired_count = 0
-                if commit_changes:
-                    exp_cur = conn.execute(
-                        """
-                        UPDATE deliveries
-                        SET state = 'expired', reason = 'max_hold_age'
-                        WHERE target_key = ? AND state = 'held' AND created_at < ?
-                        """,
-                        (target_key, expire_cutoff),
-                    )
-                    expired_count = int(exp_cur.rowcount)
-                else:
-                    row = conn.execute(
-                        "SELECT COUNT(*) AS c FROM deliveries WHERE target_key = ? AND state = 'held' AND created_at < ?",
-                        (target_key, expire_cutoff),
-                    ).fetchone()
-                    expired_count = int(row["c"]) if row else 0
-
                 sent_row = conn.execute(
                     """
                     SELECT COUNT(*) AS c FROM deliveries
@@ -535,6 +549,11 @@ class ProactiveStore:
                     hold_reason = "cap"
 
                 if hold_reason is not None:
+                    expired_row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM deliveries WHERE target_key = ? AND state = 'held' AND created_at < ?",
+                        (target_key, expire_cutoff),
+                    ).fetchone()
+                    expired_count = int(expired_row["c"]) if expired_row else 0
                     if commit_changes:
                         conn.execute(
                             """
@@ -554,6 +573,24 @@ class ProactiveStore:
                         held_items=(),
                         expired_count=expired_count,
                     )
+
+                expired_count = 0
+                if commit_changes:
+                    exp_cur = conn.execute(
+                        """
+                        UPDATE deliveries
+                        SET state = 'expired', reason = 'max_hold_age'
+                        WHERE target_key = ? AND state = 'held' AND created_at < ?
+                        """,
+                        (target_key, expire_cutoff),
+                    )
+                    expired_count = int(exp_cur.rowcount)
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM deliveries WHERE target_key = ? AND state = 'held' AND created_at < ?",
+                        (target_key, expire_cutoff),
+                    ).fetchone()
+                    expired_count = int(row["c"]) if row else 0
 
                 held_rows = conn.execute(
                     """
@@ -838,15 +875,42 @@ class ProactiveStore:
         prio = (priority or "normal").strip().lower()
         if prio not in {"high", "normal", "low"}:
             prio = "normal"
+        fp = str(fingerprint or "").strip()[:64]
+        if not fp:
+            return None
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute(
-                    "SELECT id FROM proposals WHERE fingerprint = ?",
-                    (fingerprint,),
+                    "SELECT id, state FROM proposals WHERE fingerprint = ?",
+                    (fp,),
                 ).fetchone()
                 if existing is not None:
+                    if str(existing["state"] or "") == "resolved":
+                        # A previously resolved condition (e.g. recovered cron job or resolved
+                        # source_health alert) has genuinely recurred -> reopen cleanly.
+                        conn.execute(
+                            """
+                            UPDATE proposals
+                            SET source = ?, title = ?, reason = ?, suggested_action = ?,
+                                state = 'open', priority = ?, created_at = ?, updated_at = ?,
+                                notified_at = NULL, desktop_shown_at = NULL, snooze_until = NULL
+                            WHERE id = ?
+                            """,
+                            (
+                                source[:64],
+                                title[:180],
+                                reason[:280],
+                                suggested_action[:280],
+                                prio,
+                                now,
+                                now,
+                                int(existing["id"]),
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                        return int(existing["id"])
                     conn.execute("ROLLBACK")
                     return None
                 cur = conn.execute(
@@ -856,7 +920,7 @@ class ProactiveStore:
                     VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)
                     """,
                     (
-                        fingerprint[:64],
+                        fp,
                         source[:64],
                         title[:180],
                         reason[:280],
@@ -880,34 +944,46 @@ class ProactiveStore:
         source: str = "",
         similarity_threshold: float = 0.72,
     ) -> bool:
-        """Return True if an existing proposal (any state) is semantically a near-duplicate.
+        """Return True if an currently open proposal is semantically a near-duplicate.
 
-        Strips boilerplate prefixes (e.g. ``Wichtige Mail:``) before comparison and avoids
-        comparing generic mail/calendar boilerplate reasons (same sender + backend) so two
-        distinct mails from the same sender (e.g. ``Termin Zahnarzt`` vs ``Termin Autohaus``)
-        are never falsely collapsed as duplicates.
+        Only compares against ``state = 'open'`` proposals (declined topics live in TTL-bounded
+        ``find_matching_decline``, and accepted/dismissed alerts must not silence future incidents).
+        Cross-source dedup is scoped to Mail <-> Calendar so distinct sources and peer profiles
+        never suppress one another.
         """
-        cand_core = _strip_proposal_prefix(title)
-        structured_src = (source or "").strip().lower() in {"mail", "calendar", "mail_calendar", "source_health"}
-        cand_dates = extract_canonical_date_markers(cand_core) if structured_src else (frozenset(), frozenset())
-        cand_text = cand_core if structured_src else f"{cand_core} {reason}".strip()
+        cand_prefix, cand_core = _split_proposal_prefix(title)
+        src_norm = (source or "").strip().lower()
+        comms_sources = {"mail", "calendar", "mail_calendar"}
+        template_sources = {
+            "mail", "calendar", "mail_calendar", "source_health",
+            "cron_health", "markdown_tasks",
+        }
+        multi_check_sources = {"cron_health", "markdown_tasks"}
+        is_template_src = src_norm in template_sources or src_norm.startswith("peer:")
+        cand_dates = extract_canonical_date_markers(cand_core) if is_template_src else (frozenset(), frozenset())
+        cand_text = cand_core if is_template_src else f"{cand_core} {reason}".strip()
         with self._lock:
             conn = self._connect()
             rows = conn.execute(
                 """
                 SELECT source, title, reason FROM proposals
-                WHERE state NOT IN ('resolved', 'expired')
+                WHERE state = 'open'
                 ORDER BY created_at DESC LIMIT 200
                 """
             ).fetchall()
         for row in rows:
-            ex_core = _strip_proposal_prefix(str(row["title"] or ""))
+            row_src = str(row["source"] or "").strip().lower()
+            if src_norm and row_src and row_src != src_norm:
+                if not (src_norm in comms_sources and row_src in comms_sources):
+                    continue
+            ex_prefix, ex_core = _split_proposal_prefix(str(row["title"] or ""))
             if not cand_core or not ex_core:
                 continue
-            # Two mail/calendar items carrying distinct explicit dates/times (e.g.
-            # "Training Extra - 29. Dez." vs "4. Jan." vs "7. Jan.") are distinct events,
-            # not duplicates of one another — while "12.12." and "2026-12-12" match.
-            if structured_src and cand_dates[0]:
+            # Distinct health/task check types on the same job/task (e.g. "Ungated agent watcher"
+            # vs "Broadcast delivery" for "Slack Poller") are separate actionable findings.
+            if src_norm in multi_check_sources and cand_prefix and ex_prefix and cand_prefix != ex_prefix:
+                continue
+            if is_template_src and cand_dates[0]:
                 ex_dates = extract_canonical_date_markers(ex_core)
                 if date_markers_conflict(cand_dates, ex_dates):
                     continue
@@ -915,7 +991,7 @@ class ProactiveStore:
                 return True
             if token_overlap_score(cand_core, ex_core) >= 0.80:
                 return True
-            if not structured_src and str(row["source"] or "").strip().lower() not in {"mail", "calendar", "mail_calendar", "source_health"}:
+            if not is_template_src and row_src not in template_sources and not row_src.startswith("peer:"):
                 existing = f"{ex_core} {row['reason']}".strip()
                 if token_overlap_score(cand_text, existing) >= 0.75:
                     return True
@@ -949,7 +1025,7 @@ class ProactiveStore:
                 WHERE state = 'open'
                   AND desktop_shown_at IS NULL
                   AND (snooze_until IS NULL OR snooze_until <= ?)
-                ORDER BY created_at DESC
+                ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
                 LIMIT ?
                 """,
                 (now, max(1, min(limit, 25))),
@@ -989,7 +1065,7 @@ class ProactiveStore:
                 WHERE state = 'open'
                   AND notified_at IS NULL
                   AND (snooze_until IS NULL OR snooze_until <= ?)
-                ORDER BY created_at DESC
+                ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
                 LIMIT ?
                 """,
                 (now, max(1, min(limit, 25))),
@@ -1011,6 +1087,7 @@ class ProactiveStore:
         target_key: str,
         proposal_ids: list[int],
         now_ts: Optional[int] = None,
+        escalate_backoff: bool = True,
     ) -> None:
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
@@ -1027,18 +1104,19 @@ class ProactiveStore:
                         f"UPDATE proposals SET notified_at = ? WHERE id IN ({placeholders})",
                         [now, *proposal_ids],
                     )
-                prev_row = conn.execute(
-                    "SELECT value FROM radar_state WHERE key = 'unanswered_pushes'"
-                ).fetchone()
-                prev_unanswered = int(prev_row["value"]) if (prev_row and str(prev_row["value"]).isdigit()) else 0
-                conn.execute(
-                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', ?, ?)",
-                    (str(prev_unanswered + 1), now),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('last_push_ts', ?, ?)",
-                    (str(now), now),
-                )
+                if escalate_backoff:
+                    prev_row = conn.execute(
+                        "SELECT value FROM radar_state WHERE key = 'unanswered_pushes'"
+                    ).fetchone()
+                    prev_unanswered = int(prev_row["value"]) if (prev_row and str(prev_row["value"]).isdigit()) else 0
+                    conn.execute(
+                        "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', ?, ?)",
+                        (str(prev_unanswered + 1), now),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO radar_state (key, value, updated_at) VALUES ('last_push_ts', ?, ?)",
+                        (str(now), now),
+                    )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1252,7 +1330,7 @@ class ProactiveStore:
         now_ts: Optional[int] = None,
     ) -> int:
         """Auto-resolve open proposals whose source item was read/completed/expired."""
-        unique = sorted({str(fp).strip() for fp in fingerprints if str(fp or "").strip()})
+        unique = sorted({str(fp).strip()[:64] for fp in fingerprints if str(fp or "").strip()})
         if not unique:
             return 0
         now = int(time.time() if now_ts is None else now_ts)
@@ -1286,7 +1364,7 @@ class ProactiveStore:
         src = (source or "").strip()
         if not src:
             return 0
-        active_set = {str(fp).strip() for fp in active_fingerprints if str(fp or "").strip()}
+        active_set = {str(fp).strip()[:64] for fp in active_fingerprints if str(fp or "").strip()}
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             conn = self._connect()
@@ -1339,7 +1417,7 @@ class ProactiveStore:
                     UPDATE proposals
                     SET state = 'expired', snooze_until = NULL, updated_at = ?
                     WHERE state = 'open'
-                      AND created_at < ?
+                      AND COALESCE(snooze_until, created_at) < ?
                       AND (snooze_until IS NULL OR snooze_until <= ?)
                     """,
                     (now, cutoff, now),
@@ -1417,6 +1495,9 @@ def format_timestamp(ts: int) -> str:
 _PROPOSAL_PREFIXES = (
     # English prefixes
     "vip mail:",
+    "ai triage mail:",
+    "ai triage mail ",
+    "vip mail:",
     "vip mail ",
     "important mail:",
     "important mail ",
@@ -1425,16 +1506,32 @@ _PROPOSAL_PREFIXES = (
     "upcoming event soon:",
     "upcoming event soon ",
     "schedule overlap:",
+    "schedule overlap ",
     "tight schedule buffer:",
+    "tight schedule buffer ",
     "open item from chat:",
+    "open item from chat ",
     "open item from api/voice:",
+    "open item from api/voice ",
     "overdue task:",
+    "overdue task ",
     "upcoming task without reminder:",
+    "upcoming task without reminder ",
     "possible schedule conflict:",
+    "possible schedule conflict ",
     "overdue cron job:",
+    "overdue cron job ",
     "failed cron job:",
+    "failed cron job ",
     "low-yield cron job:",
+    "low-yield cron job ",
+    "ungated agent watcher:",
+    "ungated agent watcher ",
+    "broadcast delivery (`deliver: all`):",
+    "broadcast delivery (`deliver: all`) ",
+    "broadcast delivery deliver all ",
     "source degraded:",
+    "source degraded ",
     # Legacy German prefixes (kept for smooth dedup with existing records)
     "vip-mail:",
     "vip-mail ",
@@ -1448,6 +1545,8 @@ _PROPOSAL_PREFIXES = (
     "knapper termin-puffer:",
     "offener punkt aus chat:",
     "offener punkt aus chat ",
+    "überfällige aufgabe:",
+    "überfällige aufgabe ",
     "aufgabe überfällig:",
     "aufgabe bald fällig:",
     "aufgaben-konflikt:",
@@ -1462,7 +1561,7 @@ def _extract_datetime_markers(text: str) -> frozenset[str]:
     return markers
 
 
-def _strip_proposal_prefix(title: str) -> str:
+def _split_proposal_prefix(title: str) -> tuple[str, str]:
     text = (title or "").strip()
     # Strip optional peer-profile tag like "[jarvis] ..." before stripping topic prefix.
     if text.startswith("[") and "]" in text[:32]:
@@ -1473,5 +1572,10 @@ def _strip_proposal_prefix(title: str) -> str:
     for prefix in _PROPOSAL_PREFIXES:
         if low.startswith(prefix):
             stripped = text[len(prefix):].strip()
-            return stripped or text
-    return text
+            if stripped:
+                return prefix.rstrip(": ").strip(), stripped
+    return "", text
+
+
+def _strip_proposal_prefix(title: str) -> str:
+    return _split_proposal_prefix(title)[1]

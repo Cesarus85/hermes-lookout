@@ -82,35 +82,51 @@ def build_lookout_inbox_handler(controller: ProactiveController):
         if action == "list":
             return json.dumps({"ok": True, "action": action, "message": controller.format_inbox()})
 
+        def _parse_pid(raw: Any) -> int | None:
+            if raw is None or isinstance(raw, bool):
+                return None
+            if isinstance(raw, int):
+                return raw if raw > 0 else None
+            if isinstance(raw, float) and raw.is_integer() and raw > 0:
+                return int(raw)
+            s = str(raw).strip()
+            return int(s) if s.isdigit() and int(s) > 0 else None
+
         if action in {"accept", "dismiss", "decline"}:
-            if pid_raw is None or isinstance(pid_raw, bool) or not str(pid_raw).isdigit():
+            pid = _parse_pid(pid_raw)
+            if pid is None:
                 return json.dumps({"ok": False, "error": f"action='{action}' requires an integer proposal_id."})
-            msg = controller.handle_slash(f"inbox {action} {int(pid_raw)}")
-            ok = "not found" not in msg.lower()
-            return json.dumps({"ok": ok, "action": action, "proposal_id": int(pid_raw), "message": msg})
+            msg = controller.handle_slash(f"inbox {action} {pid}")
+            ok = msg.startswith(f"Proposal `#{pid}` ") and not msg.endswith("not found.")
+            return json.dumps({"ok": ok, "action": action, "proposal_id": pid, "message": msg})
 
         if action == "snooze":
-            if pid_raw is None or isinstance(pid_raw, bool) or not str(pid_raw).isdigit():
+            pid = _parse_pid(pid_raw)
+            if pid is None:
                 return json.dumps({"ok": False, "error": "action='snooze' requires an integer proposal_id."})
             if not duration:
                 return json.dumps({"ok": False, "error": "action='snooze' requires a duration (e.g. '2h', 'tomorrow')."})
-            msg = controller.handle_slash(f"inbox snooze {int(pid_raw)} {duration}")
+            msg = controller.handle_slash(f"inbox snooze {pid} {duration}")
             ok = msg.startswith("Snoozed proposal")
             return json.dumps({
                 "ok": ok,
                 "action": action,
-                "proposal_id": int(pid_raw),
+                "proposal_id": pid,
                 "duration": duration,
                 "message": msg,
             })
 
         if action == "set_quiet":
+            if not value:
+                return json.dumps({"ok": False, "error": "action='set_quiet' requires a non-empty value (e.g. '23:00-07:00' or 'off')."})
             cmd = f"quiet {value}".strip()
             msg = controller.handle_slash(cmd)
             ok = "invalid" not in msg.lower() and "not available" not in msg.lower()
             return json.dumps({"ok": ok, "action": action, "value": value, "message": msg})
 
         if action == "set_ttl":
+            if not value:
+                return json.dumps({"ok": False, "error": "action='set_ttl' requires a non-empty value (e.g. '7' or 'off')."})
             cmd = f"inbox ttl {value}".strip()
             msg = controller.handle_slash(cmd)
             ok = "please provide" not in msg.lower() and "not available" not in msg.lower()

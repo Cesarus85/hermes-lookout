@@ -35,8 +35,69 @@ except Exception:  # pragma: no cover - allows pure-stdlib unit tests without fa
     HTTPException = None  # type: ignore[assignment]
     BaseModel = object  # type: ignore[assignment]
 
-_DURATION_RE = re.compile(r"^(\d+)([mhd])$", re.IGNORECASE)
+_DURATION_RE = re.compile(r"^(\d+)(m|min|h|std|d|t)$", re.IGNORECASE)
 _CLOCK_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+_PUNCT_NORM_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def _as_int(val: Any, default: int, *, minimum: Optional[int] = None, maximum: Optional[int] = None) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        out = int(val)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and out < minimum:
+        return minimum
+    if maximum is not None and out > maximum:
+        return maximum
+    return out
+
+
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off", ""}:
+            return False
+        return default
+    return bool(val)
+
+
+def _as_str_list(val: Any, default: list[str]) -> list[str]:
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else list(default)
+    if isinstance(val, (list, tuple)):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return list(default)
+
+
+def _clean_decline_topic(title: str) -> str:
+    text = (title or "").strip()
+    if text.startswith("[") and "]" in text[:32]:
+        after = text.split("]", 1)[1].strip()
+        if after:
+            text = after
+    if ":" in text[:45]:
+        head, tail = text.split(":", 1)
+        if head.strip().lower() in {
+            "ai triage mail", "vip mail", "vip-mail", "important mail", "wichtige mail",
+            "mail ↔ calendar check", "mail ↔ kalender abgleich", "upcoming event soon",
+            "wichtiger termin bald", "schedule overlap", "tight schedule buffer",
+            "open item from chat", "open item from api/voice", "overdue task",
+            "überfällige aufgabe", "upcoming task without reminder", "possible schedule conflict",
+            "overdue cron job", "failed cron job", "low-yield cron job",
+            "ungated agent watcher", "broadcast delivery (`deliver: all`)", "source degraded",
+        } and tail.strip():
+            text = tail.strip()
+    norm = _PUNCT_NORM_RE.sub(" ", text.lower())
+    return " ".join(norm.split())[:400]
 
 
 def resolve_hermes_home() -> Path:
@@ -58,14 +119,14 @@ def parse_snooze_until(spec: str, now_dt: datetime) -> Optional[datetime]:
         unit = m.group(2).lower()
         if amt <= 0:
             return None
-        if unit == "m":
+        if unit in {"m", "min"}:
             return now_dt + timedelta(minutes=min(amt, 10_080))
-        if unit == "h":
+        if unit in {"h", "std"}:
             return now_dt + timedelta(hours=min(amt, 720))
-        if unit == "d":
+        if unit in {"d", "t"}:
             return now_dt + timedelta(days=min(amt, 90))
         return None
-    if raw in {"evening", "abend"}:
+    if raw in {"evening", "abend", "heuteabend"}:
         target = now_dt.replace(hour=18, minute=0, second=0, microsecond=0)
         return target if target > now_dt else (target + timedelta(days=1))
     if raw in {"afternoon", "nachmittag"}:
@@ -148,6 +209,7 @@ def _open_ledger_rw(home: Path) -> sqlite3.Connection:
             schedule_norm TEXT NOT NULL,
             prompt_norm TEXT NOT NULL,
             summary TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT 'user_denied',
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL
         );
@@ -180,6 +242,9 @@ def _open_ledger_rw(home: Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE proposals ADD COLUMN snooze_until INTEGER")
     if "priority" not in cols:
         conn.execute("ALTER TABLE proposals ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
+    dec_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(declines)").fetchall()}
+    if "reason" not in dec_cols:
+        conn.execute("ALTER TABLE declines ADD COLUMN reason TEXT NOT NULL DEFAULT 'user_denied'")
     try:
         os.chmod(db_file, 0o600)
     except OSError:
@@ -261,12 +326,23 @@ def _read_comms_source_health_ro(home: Path) -> list[dict[str, Any]]:
                 pass
 
 
+def _find_comms_plugin_root(home: Path) -> Optional[Path]:
+    candidates = [home / "plugins" / "hermes-lookout-comms"]
+    if home.parent.name == "profiles":
+        candidates.append(home.parent.parent / "plugins" / "hermes-lookout-comms")
+    for cand in candidates:
+        if (cand / "__init__.py").is_file():
+            return cand
+    return None
+
+
 def _load_comms_companion_module(home: Path, module_name: str) -> Any:
     """Dynamically load a read-only helper module from installed ``hermes-lookout-comms`` if present."""
-    comms_root = home / "plugins" / "hermes-lookout-comms"
-    if not (comms_root / "__init__.py").is_file():
+    comms_root = _find_comms_plugin_root(home)
+    if comms_root is None:
         return None
-    pkg_key = "_hermes_lookout_comms_dash_pkg"
+    root_hash = hashlib.sha256(str(comms_root.resolve()).encode("utf-8")).hexdigest()[:12]
+    pkg_key = f"_hermes_lookout_comms_dash_{root_hash}"
     import sys
 
     if pkg_key not in sys.modules:
@@ -279,7 +355,11 @@ def _load_comms_companion_module(home: Path, module_name: str) -> Any:
             return None
         mod = importlib.util.module_from_spec(spec)
         sys.modules[pkg_key] = mod
-        spec.loader.exec_module(mod)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(pkg_key, None)
+            raise
     sub_key = f"{pkg_key}.{module_name}"
     if sub_key in sys.modules:
         return sys.modules[sub_key]
@@ -291,7 +371,11 @@ def _load_comms_companion_module(home: Path, module_name: str) -> Any:
         return None
     sub_mod = importlib.util.module_from_spec(sub_spec)
     sys.modules[sub_key] = sub_mod
-    sub_spec.loader.exec_module(sub_mod)
+    try:
+        sub_spec.loader.exec_module(sub_mod)
+    except Exception:
+        sys.modules.pop(sub_key, None)
+        raise
     return sub_mod
 
 
@@ -341,8 +425,9 @@ class LookoutDashboardService:
         br = l_set.get("background_radar") if isinstance(l_set.get("background_radar"), dict) else {}
         dg = l_set.get("delivery_gate") if isinstance(l_set.get("delivery_gate"), dict) else {}
 
-        ttl_days = int(br.get("proposal_expire_days", 7))
-        quiet_raw = str(dg.get("quiet_hours", "22:00-07:30") if "quiet_hours" in dg else "22:00-07:30").strip()
+        ttl_days = _as_int(br.get("proposal_expire_days"), 7, minimum=0, maximum=365)
+        raw_qh = dg.get("quiet_hours", "22:00-07:30") if "quiet_hours" in dg else "22:00-07:30"
+        quiet_raw = "" if raw_qh is None else str(raw_qh).strip()
 
         conn = _open_ledger_rw(home)
         try:
@@ -352,9 +437,9 @@ class LookoutDashboardService:
                 conn.execute(
                     """
                     UPDATE proposals
-                    SET state = 'expired', updated_at = ?
+                    SET state = 'expired', snooze_until = NULL, updated_at = ?
                     WHERE state = 'open'
-                      AND created_at < ?
+                      AND COALESCE(snooze_until, created_at) < ?
                       AND (snooze_until IS NULL OR snooze_until <= ?)
                     """,
                     (now_ts, cutoff, now_ts),
@@ -435,38 +520,38 @@ class LookoutDashboardService:
         c_set = c_entry.get("settings") if isinstance(c_entry.get("settings"), dict) else {}
         c_mail = c_set.get("mail") if isinstance(c_set.get("mail"), dict) else {}
         c_cal = c_set.get("calendar") if isinstance(c_set.get("calendar"), dict) else {}
-        comms_installed = (home / "plugins" / "hermes-lookout-comms").is_dir() or "hermes-lookout-comms" in enabled_list
+        comms_installed = _find_comms_plugin_root(home) is not None or "hermes-lookout-comms" in enabled_list
 
-        accounts_raw = c_mail.get("accounts") or []
-        accounts = [str(a).strip() for a in accounts_raw if str(a).strip()]
+        accounts = _as_str_list(c_mail.get("accounts"), [])
         if not accounts and str(c_mail.get("account") or "").strip():
             accounts = [str(c_mail["account"]).strip()]
         if not accounts:
             accounts = ["default"]
 
-        cal_ids = [str(cid).strip() for cid in (c_cal.get("calendar_ids") or ["primary"]) if str(cid).strip()] or ["primary"]
+        cal_ids = _as_str_list(c_cal.get("calendar_ids"), ["primary"]) or ["primary"]
+        sources_list = _as_str_list(br.get("sources"), []) if "sources" in br else ["cron_health", "recent_sessions", "markdown_tasks"]
 
         return {
             "ok": True,
             "generated_at": _fmt_ts(now_ts),
             "lookout": {
                 "mode": str(l_set.get("mode") or "shadow"),
-                "radar_enabled": bool(br.get("enabled", False)),
-                "notify_via_gateway": bool(br.get("notify_via_gateway", False)),
+                "radar_enabled": _as_bool(br.get("enabled"), False),
+                "notify_via_gateway": _as_bool(br.get("notify_via_gateway"), False),
                 "notify_channel": str(br.get("notify_channel") or "auto"),
-                "max_pushes_per_day": int(br.get("max_pushes_per_day", 5)),
+                "max_pushes_per_day": _as_int(br.get("max_pushes_per_day"), 5, minimum=0, maximum=100),
                 "pushes_today": pushes_today,
-                "adaptive_silence": bool(br.get("adaptive_silence", True)),
+                "adaptive_silence": _as_bool(br.get("adaptive_silence"), True),
                 "unanswered_pushes": unanswered,
-                "telegram_inline_buttons": bool(br.get("telegram_inline_buttons", True)),
-                "desktop_nudge_on_chat": bool(br.get("desktop_nudge_on_chat", True)),
-                "overnight_catchup": bool(br.get("overnight_catchup", True)),
-                "scan_api_sessions": bool(br.get("scan_api_sessions", False)),
+                "telegram_inline_buttons": _as_bool(br.get("telegram_inline_buttons"), True),
+                "desktop_nudge_on_chat": _as_bool(br.get("desktop_nudge_on_chat"), True),
+                "overnight_catchup": _as_bool(br.get("overnight_catchup"), True),
+                "scan_api_sessions": _as_bool(br.get("scan_api_sessions"), False),
                 "quiet_hours": quiet_raw or "off",
                 "proposal_expire_days": ttl_days,
-                "allow_gateway_injection": bool(l_entry.get("allow_gateway_injection", False)),
-                "sources": list(br.get("sources") or ["cron_health", "recent_sessions", "markdown_tasks"]),
-                "aggregate_profiles": list(br.get("aggregate_profiles") or []),
+                "allow_gateway_injection": _as_bool(l_entry.get("allow_gateway_injection"), False),
+                "sources": sources_list,
+                "aggregate_profiles": _as_str_list(br.get("aggregate_profiles"), []),
                 "delivery_stats_7d": deliv_7d,
             },
             "counts": {
@@ -486,19 +571,19 @@ class LookoutDashboardService:
                 "installed": comms_installed,
                 "enabled": "hermes-lookout-comms" in enabled_list,
                 "mode": str(c_set.get("mode") or "shadow"),
-                "mail_enabled": bool(c_mail.get("enabled", True)),
+                "mail_enabled": _as_bool(c_mail.get("enabled"), True),
                 "mail_backend": str(c_mail.get("backend") or "auto"),
                 "mail_accounts": accounts,
-                "realtime_idle": bool(c_mail.get("realtime_idle", False)),
-                "llm_triage": bool(c_mail.get("llm_triage", False)),
-                "max_llm_triage_per_scan": int(c_mail.get("max_llm_triage_per_scan", 5)),
+                "realtime_idle": _as_bool(c_mail.get("realtime_idle"), False),
+                "llm_triage": _as_bool(c_mail.get("llm_triage"), False),
+                "max_llm_triage_per_scan": _as_int(c_mail.get("max_llm_triage_per_scan"), 5, minimum=1, maximum=20),
                 "triage_cache_count": _count_comms_triage_cache_ro(home),
-                "vip_senders": [str(s) for s in (c_mail.get("vip_senders") or [])],
-                "ignore_senders": [str(s) for s in (c_mail.get("ignore_senders") or [])],
-                "calendar_enabled": bool(c_cal.get("enabled", True)),
+                "vip_senders": _as_str_list(c_mail.get("vip_senders"), []),
+                "ignore_senders": _as_str_list(c_mail.get("ignore_senders"), []),
+                "calendar_enabled": _as_bool(c_cal.get("enabled"), True),
                 "calendar_backend": str(c_cal.get("backend") or "auto"),
                 "calendar_ids": cal_ids,
-                "lookahead_hours": int(c_cal.get("lookahead_hours", 48)),
+                "lookahead_hours": _as_int(c_cal.get("lookahead_hours"), 48, minimum=1, maximum=336),
                 "recorded_findings": _count_comms_findings_ro(home),
                 "source_health": _read_comms_source_health_ro(home),
                 "has_google_oauth": comms_installed,
@@ -533,80 +618,96 @@ class LookoutDashboardService:
 
         conn = _open_ledger_rw(home)
         try:
-            row = conn.execute("SELECT * FROM proposals WHERE id = ?", (int(proposal_id),)).fetchone()
-            if row is None:
-                raise LookupError(f"Proposal #{proposal_id} not found.")
-            prop = dict(row)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM proposals WHERE id = ?", (int(proposal_id),)).fetchone()
+                if row is None:
+                    raise LookupError(f"Proposal #{proposal_id} not found.")
+                prop = dict(row)
 
-            # Interactive triage resets adaptive silence backoff
-            conn.execute(
-                "INSERT INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', '0', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at",
-                (now_ts,),
-            )
+                if act == "snooze":
+                    if str(prop.get("state") or "") != "open":
+                        raise ValueError(f"Cannot snooze closed proposal #{proposal_id} (state={prop.get('state')!r}).")
+                    until_dt = parse_snooze_until(duration or "2h", now_dt)
+                    if until_dt is None:
+                        raise ValueError(f"Invalid snooze duration: {duration!r}")
+                    until_ts = int(until_dt.timestamp())
+                    conn.execute(
+                        "INSERT INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', '0', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at",
+                        (now_ts,),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE proposals
+                        SET state = 'open', snooze_until = ?, notified_at = NULL,
+                            desktop_shown_at = NULL, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (until_ts, now_ts, int(proposal_id)),
+                    )
+                    conn.execute("COMMIT")
+                    return {
+                        "ok": True,
+                        "proposal_id": int(proposal_id),
+                        "action": act,
+                        "message": f"Snoozed #{proposal_id} until {_fmt_ts(until_ts)}.",
+                    }
 
-            if act == "snooze":
-                until_dt = parse_snooze_until(duration or "2h", now_dt)
-                if until_dt is None:
-                    raise ValueError(f"Invalid snooze duration: {duration!r}")
-                until_ts = int(until_dt.timestamp())
                 conn.execute(
-                    """
-                    UPDATE proposals
-                    SET state = 'open', snooze_until = ?, notified_at = NULL,
-                        desktop_shown_at = NULL, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (until_ts, now_ts, int(proposal_id)),
+                    "INSERT INTO radar_state (key, value, updated_at) VALUES ('unanswered_pushes', '0', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at",
+                    (now_ts,),
                 )
+                state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
+                new_state = state_map[act]
+                conn.execute(
+                    "UPDATE proposals SET state = ?, snooze_until = NULL, updated_at = ? WHERE id = ?",
+                    (new_state, now_ts, int(proposal_id)),
+                )
+
+                if act == "decline":
+                    raw_cfg = self._read_config()
+                    cg = (
+                        (raw_cfg.get("plugins") or {})
+                        .get("entries", {})
+                        .get("hermes-lookout", {})
+                        .get("settings", {})
+                        .get("conversation_guard", {})
+                    )
+                    expire_days = _as_int(cg.get("decline_expire_days"), 30, minimum=1, maximum=365) if isinstance(cg, dict) else 30
+                    expires_at = now_ts + max(1, expire_days) * 86400
+                    prompt_norm = _clean_decline_topic(str(prop.get("title") or ""))
+                    fp = str(prop.get("fingerprint") or hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:32])
+                    conn.execute(
+                        """
+                        INSERT INTO declines
+                            (fingerprint, target_key, schedule_norm, prompt_norm, summary, reason, created_at, expires_at)
+                        VALUES (?, '*', '', ?, ?, 'dashboard_declined', ?, ?)
+                        """,
+                        (fp, prompt_norm, str(prop["title"])[:180], now_ts, expires_at),
+                    )
+                    conn.execute("COMMIT")
+                    return {
+                        "ok": True,
+                        "proposal_id": int(proposal_id),
+                        "action": act,
+                        "message": f"Permanently declined #{proposal_id} (added to decline memory).",
+                    }
+
+                conn.execute("COMMIT")
                 return {
                     "ok": True,
                     "proposal_id": int(proposal_id),
                     "action": act,
-                    "message": f"Snoozed #{proposal_id} until {_fmt_ts(until_ts)}.",
+                    "message": f"Marked #{proposal_id} as {new_state}.",
                 }
-
-            state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
-            new_state = state_map[act]
-            conn.execute(
-                "UPDATE proposals SET state = ?, updated_at = ? WHERE id = ?",
-                (new_state, now_ts, int(proposal_id)),
-            )
-
-            if act == "decline":
-                raw_cfg = self._read_config()
-                cg = (
-                    (raw_cfg.get("plugins") or {})
-                    .get("entries", {})
-                    .get("hermes-lookout", {})
-                    .get("settings", {})
-                    .get("conversation_guard", {})
-                )
-                expire_days = int(cg.get("decline_expire_days", 30)) if isinstance(cg, dict) else 30
-                expires_at = now_ts + max(1, expire_days) * 86400
-                prompt_norm = f"{prop['title']} {prop['reason']}".lower()[:400]
-                fp = str(prop.get("fingerprint") or hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:32])
-                conn.execute(
-                    """
-                    INSERT INTO declines
-                        (fingerprint, target_key, schedule_norm, prompt_norm, summary, created_at, expires_at)
-                    VALUES (?, '*', '', ?, ?, ?, ?)
-                    """,
-                    (fp, prompt_norm, str(prop["title"])[:180], now_ts, expires_at),
-                )
-                return {
-                    "ok": True,
-                    "proposal_id": int(proposal_id),
-                    "action": act,
-                    "message": f"Permanently declined #{proposal_id} (added to decline memory).",
-                }
-
-            return {
-                "ok": True,
-                "proposal_id": int(proposal_id),
-                "action": act,
-                "message": f"Marked #{proposal_id} as {new_state}.",
-            }
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
         finally:
             conn.close()
 

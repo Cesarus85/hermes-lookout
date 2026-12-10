@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 from .background_radar import BackgroundRadar
 from .config import VALID_MODES, VALID_NOTIFY_CHANNELS, ProactiveConfig, parse_quiet_hours
 from .conversation_guard import detect_native_schedule_cards
-from .normalize import fingerprint_text, normalize_text
+from .normalize import fingerprint_text, normalize_text, strip_proposal_boilerplate
 from .store import ProactiveStore, format_timestamp, local_day_start_timestamp
 
 
@@ -228,7 +228,7 @@ class ProactiveController:
         return "Usage: `/lookout repeats [list | reset [job_id]]`"
 
     def _handle_budget(self, args: list[str]) -> str:
-        day_start = local_day_start_timestamp()
+        day_start = local_day_start_timestamp(self._now_provider())
         if args and args[0].lower() == "reset":
             count = self._store.reset_budget_today(day_start)
             return f"Reset today's delivery budget and held updates ({count} entry/entries removed)."
@@ -524,9 +524,11 @@ class ProactiveController:
                     "Allowed: `30m`, `2h`, `1d`, `afternoon`, `evening`, `tomorrow`, `week`, or `HH:MM`."
                 )
             until_ts = int(until_dt.timestamp())
-            updated = self._store.snooze_proposal(pid, until_ts=until_ts, now_ts=int(now_dt.timestamp()))
+            now_ts = int(now_dt.timestamp())
+            updated = self._store.snooze_proposal(pid, until_ts=until_ts, now_ts=now_ts)
             if updated is None:
                 return f"Open proposal `#{pid}` not found."
+            self._store.reset_unanswered_pushes(now_ts=now_ts)
             return (
                 f"Snoozed proposal `#{pid}` (**{updated['title']}**) until **{format_timestamp(until_ts)}** — "
                 "it will automatically resurface once the snooze expires."
@@ -534,19 +536,23 @@ class ProactiveController:
         if action in {"accept", "dismiss", "decline"} and len(args) >= 2 and args[1].isdigit():
             pid = int(args[1])
             state_map = {"accept": "accepted", "dismiss": "dismissed", "decline": "declined"}
-            updated = self._store.set_proposal_state(pid, state_map[action])
+            now_ts = int(self._now_provider().timestamp())
+            updated = self._store.set_proposal_state(pid, state_map[action], now_ts=now_ts)
             if updated is None:
                 return f"Proposal `#{pid}` not found."
+            self._store.reset_unanswered_pushes(now_ts=now_ts)
             if action == "decline":
                 cfg = self._get_config()
+                core_topic = strip_proposal_boilerplate(str(updated["title"] or "")) or str(updated["title"] or "")
                 self._store.record_decline(
                     fingerprint=updated["fingerprint"],
                     target_key="*",
                     schedule_norm="",
-                    prompt_norm=normalize_text(f"{updated['title']} {updated['reason']}", strip_numbers=True),
+                    prompt_norm=normalize_text(core_topic, strip_numbers=True),
                     summary=updated["title"],
                     expire_days=cfg.conversation_guard.decline_expire_days,
                     reason="inbox_declined",
+                    now_ts=now_ts,
                 )
                 return f"Proposal `#{pid}` permanently declined and saved in `/lookout declines`."
             if action == "dismiss":
@@ -612,7 +618,7 @@ class ProactiveController:
 
     def format_status(self) -> str:
         cfg = self._get_config()
-        stats = self._store.summary_stats(local_day_start_timestamp())
+        stats = self._store.summary_stats(local_day_start_timestamp(self._now_provider()), now_ts=int(self._now_provider().timestamp()))
         qh = cfg.delivery_gate.quiet_hours.raw if cfg.delivery_gate.quiet_hours else "off"
         radar_sources = ", ".join(cfg.background_radar.sources) or "-"
         funnel_part = (

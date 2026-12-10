@@ -37,16 +37,17 @@ _UNIT_TO_SECONDS = {
 }
 
 # Positive claim patterns: assistant asserts it ALREADY created/scheduled a job or reminder.
+_IN_SENTENCE = r"(?:\d\.|[^.!?\n])"
 _PHANTOM_CLAIM_PATTERNS = (
     # German
     re.compile(
-        r"\b(?:ich\s+habe|hab(?:e)?\s+ich|wurde(?:n)?|ist)\b[^.!?\n]{0,80}"
-        r"\b(?:erinnerung|reminder|cron(?:-?job)?|zeitplan|wecker|aufgabe|benachrichtigung|überwachung|watcher)\b[^.!?\n]{0,60}"
+        rf"\b(?:ich\s+habe|hab(?:e)?\s+ich|wurde(?:n)?|ist)\b{_IN_SENTENCE}{{0,80}}"
+        rf"\b(?:erinnerung|reminder|cron(?:-?job)?|zeitplan|wecker|aufgabe|benachrichtigung|überwachung|watcher)\b{_IN_SENTENCE}{{0,60}}"
         r"\b(?:angelegt|eingerichtet|erstellt|geplant|gespeichert|aktiviert|eingestellt|gesetzt)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:erinnerung|cron(?:-?job)?|reminder|benachrichtigung|watcher)\b[^.!?\n]{0,50}"
+        rf"\b(?:erinnerung|cron(?:-?job)?|reminder|benachrichtigung|watcher)\b{_IN_SENTENCE}{{0,50}}"
         r"\b(?:wurde|ist)\s+(?:angelegt|eingerichtet|erstellt|geplant|gespeichert|aktiviert|gesetzt)\b",
         re.IGNORECASE,
     ),
@@ -56,13 +57,13 @@ _PHANTOM_CLAIM_PATTERNS = (
     ),
     # English
     re.compile(
-        r"\b(?:i(?:'ve|\s+have)|it(?:'s|\s+has\s+been)|job\s+has\s+been|reminder\s+has\s+been)\b[^.!?\n]{0,60}"
-        r"\b(?:scheduled|set\s+up|created|saved|configured)\b[^.!?\n]{0,60}"
+        rf"\b(?:i(?:'ve|\s+have)|it(?:'s|\s+has\s+been)|job\s+has\s+been|reminder\s+has\s+been)\b{_IN_SENTENCE}{{0,60}}"
+        rf"\b(?:scheduled|set\s+up|created|saved|configured)\b{_IN_SENTENCE}{{0,60}}"
         r"\b(?:reminder|cron(?:\s+job)?|job|alert|watcher|check-?in|follow-?up)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:reminder|cron(?:\s+job)?|scheduled\s+job|alert|watcher)\b[^.!?\n]{0,40}"
+        rf"\b(?:reminder|cron(?:\s+job)?|scheduled\s+job|alert|watcher)\b{_IN_SENTENCE}{{0,40}}"
         r"\b(?:is|has\s+been)\s+(?:set|scheduled|created|saved|active)\b",
         re.IGNORECASE,
     ),
@@ -377,13 +378,85 @@ _ENTITY_ANCHOR_RE = re.compile(
     r"(?:#\d{3,}|[a-z0-9_.-]+/[a-z0-9_.-]+|[a-z0-9]+-[a-z0-9-]+)",
     re.IGNORECASE,
 )
+_EMAIL_ADDR_RE = re.compile(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ISO_DATE_ANCHOR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_GENERIC_ANCHORS = frozenset({
+    "api/voice", "e-mail", "no-reply", "noreply", "follow-up", "t-online",
+    "auto-resolve", "check-in", "one-shot", "read-only", "re-run", "built-in",
+    "real-time", "opt-in", "non-high", "no-agent", "zero-token", "low-yield",
+    "co-op", "sign-in", "log-in", "opt-out", "self-silent", "multi-profile",
+})
+
+# Generic plugin/transport/template vocabulary that must never cause unrelated
+# proposals (e.g. two different IMAP emails) to match in decline memory.
+_DECLINE_BOILERPLATE_WORDS = frozenset({
+    "mail", "email", "unread", "left", "via", "imap", "himalaya", "gog",
+    "header", "headers", "triage", "important", "vip", "ai", "ungelesen",
+    "ungelesene", "belassen", "upcoming", "event", "events", "calendar",
+    "kalender", "overdue", "active", "task", "tasks", "aufgabe", "aufgaben",
+    "due", "fällig", "source", "degraded", "failed", "failure", "streak",
+    "ungated", "watcher", "broadcast", "delivery", "deliver", "open", "item",
+    "voice", "api", "chat", "com", "org", "net", "gmail", "googlemail",
+    "gmx", "web", "icloud", "outlook", "yahoo", "online", "wichtige",
+    "wichtiger", "überfällige", "überfälliger", "fehlgeschlagener",
+    "abgleich", "check", "soon", "bald", "without", "ohne", "possible",
+    "schedule", "conflict", "overlap", "tight", "buffer", "low", "yield",
+})
+
+_DECLINE_BOILERPLATE_PHRASES = (
+    re.compile(r"\(ai\s+header\s+triage[^)]*\)", re.IGNORECASE),
+    re.compile(r"\(via\s+(?:imap|himalaya|gog)[^)]*\)", re.IGNORECASE),
+    re.compile(r"\b(?:unread\s+email\s+from|ungelesene\s+mail\s+von)\b.*", re.IGNORECASE),
+    re.compile(r"\b(?:ai\s+header\s+triage\s+via\s+(?:imap|himalaya|gog)|via\s+(?:imap|himalaya|gog)\s+(?:left\s+unread|ungelesen\s+belassen))\b", re.IGNORECASE),
+    re.compile(r"\b(?:active\s+task\s+in|aktive\s+aufgabe\s+in)\b.*", re.IGNORECASE),
+    re.compile(r"\b(?:ai\s+triage\s+mail|vip[\s-]mail|important\s+mail|wichtige\s+mail|mail\s*(?:↔\s*)?(?:calendar\s+check|kalender\s+abgleich)|upcoming\s+event\s+soon|wichtiger\s+termin\s+bald|schedule\s+overlap|termin-überschneidung|tight\s+schedule\s+buffer|knapper\s+termin-puffer|open\s+item\s+from\s+(?:chat|api/voice)|offener\s+punkt\s+aus\s+chat|overdue\s+task|überfällige\s+aufgabe|aufgabe\s+überfällig|upcoming\s+task\s+without\s+reminder|aufgabe\s+bald\s+fällig|possible\s+schedule\s+conflict|aufgaben-konflikt|overdue\s+cron\s+job|überfälliger\s+cronjob|failed\s+cron\s+job|fehlgeschlagener\s+cronjob|low-yield\s+cron\s+job|ungated\s+agent\s+watcher|broadcast\s+delivery(?:\s*\(?`?deliver:?\s*all`?\)?)?|source\s+degraded)\s*:?", re.IGNORECASE),
+)
+
+
+def strip_proposal_boilerplate(text: str) -> str:
+    """Strip recurring plugin prefixes, sender/transport boilerplate, URLs, and email addresses."""
+    if not text:
+        return ""
+    out = text.strip()
+    if out.startswith("[") and "]" in out[:32]:
+        after = out.split("]", 1)[1].strip()
+        if after:
+            out = after
+    out = _URL_RE.sub(" ", out)
+    out = _EMAIL_ADDR_RE.sub(" ", out)
+    for pat in _DECLINE_BOILERPLATE_PHRASES:
+        out = pat.sub(" ", out)
+    return _WS_RE.sub(" ", out).strip()
+
+
+def decline_topic_tokens(text: str) -> set[str]:
+    """Meaningful topic tokens for decline matching, stripped of plugin/transport boilerplate."""
+    cleaned = strip_proposal_boilerplate(text)
+    norm = normalize_text(cleaned, strip_numbers=True)
+    return {
+        _stem_token(tok)
+        for tok in norm.split()
+        if len(tok) >= 3 and tok not in _STOPWORDS and tok not in _DECLINE_BOILERPLATE_WORDS
+    }
 
 
 def extract_entity_anchors(text: str) -> set[str]:
     """Extract high-specificity anchors (issue IDs like ``#158538``, ``owner/repo``, hyphenated slugs)."""
     if not text:
         return set()
-    return {m.group(0).lower() for m in _ENTITY_ANCHOR_RE.finditer(text) if len(m.group(0)) >= 4}
+    cleaned = _URL_RE.sub(" ", _EMAIL_ADDR_RE.sub(" ", text))
+    anchors: set[str] = set()
+    for m in _ENTITY_ANCHOR_RE.finditer(cleaned):
+        val = m.group(0).lower()
+        if len(val) < 4:
+            continue
+        if _ISO_DATE_ANCHOR_RE.match(val) or val in _GENERIC_ANCHORS:
+            continue
+        if val.startswith(("http", "www.")) or "/" in val and val.split("/", 1)[0] in {"api", "text", "image", "application"}:
+            continue
+        anchors.add(val)
+    return anchors
 
 
 def _stem_token(tok: str) -> str:
@@ -449,9 +522,8 @@ def detect_phantom_schedule_claim(text: str) -> Optional[str]:
     """
     if not text or len(text.strip()) < 12:
         return None
-    # Inspect sentence-by-sentence so a question in one sentence doesn't mask a claim in another,
-    # while a negation inside the same sentence suppresses false positives.
-    sentences = re.split(r"(?<=[.!?\n])\s+", text.strip())
+    # Inspect sentence-by-sentence without splitting on German date ordinals like "12. Mai" or "12.12.".
+    sentences = re.split(r"(?<!\b\d\.)(?<!\b\d\d\.)(?<=[.!?])\s+|\n+", text.strip())
     for sentence in sentences:
         s = sentence.strip()
         if not s or s.endswith("?"):
@@ -471,7 +543,7 @@ def detect_dangling_schedule_announcement(text: str) -> Optional[str]:
     """
     if not text or len(text.strip()) < 10:
         return None
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", text.strip()) if s.strip()]
+    sentences = [s.strip() for s in re.split(r"(?<!\b\d\.)(?<!\b\d\d\.)(?<=[.!?])\s+|\n+", text.strip()) if s.strip()]
     if not sentences:
         return None
     last = sentences[-1]

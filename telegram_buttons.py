@@ -67,30 +67,44 @@ def callback_targets_proposal(callback_data: str, proposal_id: int) -> bool:
     return parsed is not None and parsed.proposal_id == proposal_id
 
 
+def _truncate_plain(text: str, max_len: int) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 1)].rstrip() + "…"
+
+
 def build_card_html(proposals: Sequence[Mapping[str, Any]]) -> str:
-    """Build a crisp, HTML-escaped Telegram card for one or more radar proposals."""
-    count = len(proposals)
+    """Build a crisp, HTML-escaped Telegram card for up to 5 radar proposals (matching button rows)."""
+    shown = list(proposals)[:5]
+    count = len(shown)
     noun = "item" if count == 1 else "items"
-    lines = [f"👁 <b>Hermes Lookout</b> ({count} new {noun})", ""]
-    for item in proposals:
+    header = f"👁 <b>Hermes Lookout</b> ({count} new {noun})\n"
+    footer = "<i>Tap an action below — or tap 💬 Handle to discuss with your assistant.</i>"
+    blocks: list[str] = [header]
+    budget = _TELEGRAM_TEXT_LIMIT - len(header) - len(footer) - 24
+    used = 0
+    for item in shown:
         pid = int(item["id"])
-        source = html.escape(str(item.get("source") or "radar"))
-        title = html.escape(str(item.get("title") or "").strip())
-        reason = html.escape(str(item.get("reason") or "").strip())
-        suggested = html.escape(str(item.get("suggested_action") or "").strip())
+        source = html.escape(_truncate_plain(str(item.get("source") or "radar"), 40))
+        title = html.escape(_truncate_plain(str(item.get("title") or ""), 160))
+        reason = html.escape(_truncate_plain(str(item.get("reason") or ""), 220))
+        suggested = html.escape(_truncate_plain(str(item.get("suggested_action") or ""), 180))
         is_high = str(item.get("priority") or "normal").lower() == "high"
         badge = f"🔴 <b>#{pid} [HIGH]</b>" if is_high else f"📌 <b>#{pid}</b>"
-        lines.append(f"{badge} <i>[{source}]</i> {title}")
+        entry_lines = [f"{badge} <i>[{source}]</i> {title}"]
         if reason:
-            lines.append(f"<i>Why:</i> {reason}")
+            entry_lines.append(f"<i>Why:</i> {reason}")
         if suggested:
-            lines.append(f"<i>Next:</i> {suggested}")
-        lines.append("")
-    lines.append("<i>Tap an action below — or tap 💬 Handle to discuss with your assistant.</i>")
-    rendered = "\n".join(lines).strip()
-    if len(rendered) > _TELEGRAM_TEXT_LIMIT:
-        rendered = rendered[: _TELEGRAM_TEXT_LIMIT - 20].rstrip() + "\n<i>(truncated)</i>"
-    return rendered
+            entry_lines.append(f"<i>Next:</i> {suggested}")
+        entry = "\n".join(entry_lines) + "\n"
+        if used + len(entry) > budget and len(blocks) > 1:
+            blocks.append("<i>(additional items truncated — see /lookout inbox)</i>\n")
+            break
+        blocks.append(entry)
+        used += len(entry)
+    blocks.append(footer)
+    return "\n".join(blocks).strip()
 
 
 def build_button_specs(proposals: Sequence[Mapping[str, Any]]) -> list[list[tuple[str, str]]]:
@@ -173,13 +187,23 @@ def is_authorized_callback(
     expected_user_id: str = "",
     adapter_home_chat_id: str = "",
 ) -> bool:
-    """Fail-closed owner check verifying the tapper matches this profile's Telegram owner."""
+    """Fail-closed owner check verifying the tapper matches this profile's Telegram owner.
+
+    For Telegram group/supergroup chats (negative ``actual_chat_id``), when an owner
+    ``expected_user_id`` is configured, require that the tapping user matches it so
+    arbitrary group members cannot mutate inbox state or trigger agent turns.
+    """
     allowed_chats = {c.strip() for c in (expected_chat_id, adapter_home_chat_id) if str(c or "").strip()}
     allowed_users = {u.strip() for u in (expected_user_id,) if str(u or "").strip()}
     if not allowed_chats and not allowed_users:
         return False
     chat = (actual_chat_id or "").strip()
     user = (actual_user_id or "").strip()
+    is_group = chat.startswith("-")
+    if is_group and allowed_users:
+        if user not in allowed_users:
+            return False
+        return not allowed_chats or chat in allowed_chats
     if chat and chat in allowed_chats:
         return True
     if user and user in allowed_users:
@@ -351,8 +375,9 @@ class TelegramButtonBridge:
 
         try:
             if running is loop:
-                loop.create_task(_send())
-                return True
+                # Cannot block the running PTB loop synchronously; return False so caller
+                # falls back safely rather than falsely marking unverified sends as notified.
+                return False
             fut = asyncio.run_coroutine_threadsafe(_send(), loop)
             return bool(fut.result(timeout=15.0))
         except Exception:
@@ -405,7 +430,8 @@ class TelegramButtonBridge:
         from_user = getattr(query, "from_user", None)
         actual_user_id = str(getattr(from_user, "id", "") or "")
 
-        target = self._resolve_target(cfg) or {}
+        raw_target = self._resolve_target(cfg) or {}
+        target = raw_target if str(raw_target.get("platform") or "").lower() == "telegram" else {}
         authorized = is_authorized_callback(
             actual_chat_id=actual_chat_id,
             actual_user_id=actual_user_id,
@@ -441,12 +467,20 @@ class TelegramButtonBridge:
             return
 
         if parsed.action == "snooze":
+            if str(proposal.get("state") or "") != "open":
+                st = str(proposal.get("state") or "closed")
+                await self._safe_answer(query, f"Proposal #{pid} is already {st}.")
+                await self._update_card_message(query, status_line=f"#{pid}: already {st}", proposal_id=pid)
+                return
             reply = self._controller.handle_slash(f"inbox snooze {pid} {parsed.arg}")
+            if not reply.startswith("Snoozed proposal"):
+                await self._safe_answer(query, reply[:180], show_alert=True)
+                return
             label = "until tomorrow 08:00" if parsed.arg == "tomorrow" else f"for {parsed.arg}"
             await self._safe_answer(query, f"⏰ Snoozed #{pid} {label}")
             await self._update_card_message(
                 query,
-                status_line=f"#{pid}: ⏰ {reply}",
+                status_line=f"#{pid}: ⏰ Snoozed {label}",
                 proposal_id=pid,
             )
             return
@@ -472,12 +506,18 @@ class TelegramButtonBridge:
             return
 
         if parsed.action == "handle":
-            origin = {
+            chat_obj = getattr(msg, "chat", None)
+            raw_ctype = str(getattr(chat_obj, "type", "") or "").strip().lower()
+            chat_type = "group" if raw_ctype in {"group", "supergroup"} or actual_chat_id.startswith("-") else "dm"
+            origin: dict[str, Any] = {
                 "platform": "telegram",
                 "chat_id": actual_chat_id or str(target.get("chat_id") or ""),
-                "chat_type": "dm",
+                "chat_type": chat_type,
                 "user_id": actual_user_id or str(target.get("user_id") or actual_chat_id),
             }
+            thread_id = getattr(msg, "message_thread_id", None)
+            if thread_id is not None:
+                origin["thread_id"] = str(thread_id)
             injected = False
             if self._inject_origin_provider is not None and origin["chat_id"]:
                 try:
@@ -529,10 +569,15 @@ class TelegramButtonBridge:
                 base_html = raw_html.strip()
             else:
                 base_html = html.escape(str(getattr(msg, "text", "") or "").strip())
-        safe_status = html.escape(status_line)
-        updated_html = f"{base_html}\n• {safe_status}" if base_html else f"• {safe_status}"
-        if len(updated_html) > _TELEGRAM_TEXT_LIMIT:
-            updated_html = updated_html[: _TELEGRAM_TEXT_LIMIT - 20].rstrip() + "…"
+        safe_status = html.escape(_truncate_plain(status_line, 240))
+        if base_html and (len(base_html) + len(safe_status) + 4) <= _TELEGRAM_TEXT_LIMIT:
+            updated_html = f"{base_html}\n• {safe_status}"
+        elif base_html:
+            # Never slice raw HTML tags/entities mid-token; fall back to plain escaped text if full.
+            plain_base = html.escape(_truncate_plain(str(getattr(msg, "text", "") or ""), _TELEGRAM_TEXT_LIMIT - len(safe_status) - 20))
+            updated_html = f"{plain_base}\n• {safe_status}" if plain_base else f"• {safe_status}"
+        else:
+            updated_html = f"• {safe_status}"
 
         try:
             new_markup = _to_ptb_markup(remaining_specs) if remaining_specs else None

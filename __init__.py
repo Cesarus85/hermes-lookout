@@ -10,15 +10,16 @@ Zero-residue contract:
 
 from __future__ import annotations
 
+import contextvars
 import threading
 from typing import Any, Optional
 
-from .background_radar import BackgroundRadar
+from .background_radar import BackgroundRadar, _coerce_user_message_text
 from .commands import ProactiveController
 from .config import ProactiveConfig, read_config_from_ctx
 from .conversation_guard import PROACTIVE_GUIDANCE_SECTION_ID, ConversationGuard
 from .delivery_gate import DeliveryGate
-from .store import ProactiveStore
+from .store import ProactiveStore, resolve_default_data_dir
 from .telegram_buttons import TelegramButtonBridge
 from .tools import (
     LOOKOUT_INBOX_SCHEMA,
@@ -27,7 +28,7 @@ from .tools import (
     build_lookout_inbox_handler,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 
 def _start_deferred_push_flusher(
@@ -35,12 +36,20 @@ def _start_deferred_push_flusher(
     stop_event: threading.Event,
     *,
     interval_seconds: float = 300.0,
+    reg_ctx: Optional[contextvars.Context] = None,
 ) -> threading.Thread:
-    """Lightweight daemon thread flushing quiet-hours-deferred and snoozed pushes promptly (0 tokens)."""
+    """Lightweight daemon thread flushing quiet-hours-deferred and snoozed pushes promptly (0 tokens).
+
+    Replays the registration ``contextvars.Context`` on each tick so multi-profile
+    gateways (``gateway.multiplex_profiles: true``) stay strictly scoped to this profile.
+    """
     def _loop() -> None:
         while not stop_event.wait(max(30.0, float(interval_seconds))):
             try:
-                radar.flush_pending_pushes()
+                if reg_ctx is not None:
+                    reg_ctx.copy().run(radar.flush_pending_pushes)
+                else:
+                    radar.flush_pending_pushes()
             except Exception:
                 pass
 
@@ -51,7 +60,8 @@ def _start_deferred_push_flusher(
 
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
-    store = ProactiveStore()
+    reg_ctx = contextvars.copy_context()
+    store = ProactiveStore(data_dir=resolve_default_data_dir())
 
     def _get_config() -> ProactiveConfig:
         return read_config_from_ctx(ctx)
@@ -115,9 +125,19 @@ def register(ctx: Any) -> None:
 
     def _delegated_child() -> bool:
         try:
-            return bool(ctx.in_delegated_child())
+            from hermes_cli.plugin_session import in_delegated_child
+
+            if in_delegated_child():
+                return True
         except Exception:
-            return False
+            pass
+        try:
+            checker = getattr(ctx, "in_delegated_child", None)
+            if callable(checker):
+                return bool(checker())
+        except Exception:
+            pass
+        return False
 
     def _profile_name() -> str:
         try:
@@ -226,6 +246,7 @@ def register(ctx: Any) -> None:
         *,
         response_text: str = "",
         session_id: str = "",
+        task_id: str = "",
         platform: str = "",
         **_kwargs: Any,
     ) -> Optional[str]:
@@ -236,11 +257,12 @@ def register(ctx: Any) -> None:
                     session_id=session_id,
                     platform=platform,
                 )
-                guard.reset_turn_flags(session_id=session_id)
+                guard.reset_turn_flags(session_id=session_id, task_id=task_id)
                 return result
             return guard.check_phantom_schedule(
                 response_text=response_text,
                 session_id=session_id,
+                task_id=task_id,
                 platform=platform,
             )
         except Exception:
@@ -248,21 +270,24 @@ def register(ctx: Any) -> None:
 
     def _on_session_start(*, session_id: str = "", platform: str = "", **kwargs: Any) -> None:
         guard.on_session_start(session_id=session_id, platform=platform, **kwargs)
-        radar.record_desktop_session(session_id=session_id, platform=platform or _surface())
+        if not kwargs.get("parent_session_id"):
+            radar.record_desktop_session(session_id=session_id, platform=platform or _surface())
 
     def _on_pre_llm_call(
         *,
         session_id: str = "",
-        user_message: str = "",
+        user_message: Any = "",
         platform: str = "",
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> Optional[dict[str, str]]:
         try:
-            if _in_cron() or _delegated_child():
+            if _in_cron() or _delegated_child() or kwargs.get("parent_session_id"):
                 return None
             eff_platform = platform or _surface()
-            # Any real user turn resets adaptive silence backoff
-            if (user_message or "").strip() and not (user_message or "").strip().startswith("[hermes-lookout"):
+            msg_text = _coerce_user_message_text(user_message)
+            # Any real user turn (text or multimodal attachment) resets adaptive silence backoff
+            is_real_turn = bool(msg_text or (isinstance(user_message, (list, tuple)) and len(user_message) > 0))
+            if is_real_turn and not msg_text.startswith("[hermes-lookout"):
                 radar.on_user_interaction(platform=eff_platform)
             return radar.on_pre_llm_call_nudge(
                 session_id=session_id,
@@ -313,6 +338,7 @@ def register(ctx: Any) -> None:
 
     # 5. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
     stop_event = threading.Event()
+    flusher_thread: Optional[threading.Thread] = None
     if hasattr(ctx, "register_idle_task"):
         init_cfg = _get_config().background_radar
         ctx.register_idle_task(
@@ -322,15 +348,20 @@ def register(ctx: Any) -> None:
             min_idle_hours=max(0.25, float(init_cfg.min_idle_hours)),
             first_run="defer",
         )
-        _start_deferred_push_flusher(radar, stop_event, interval_seconds=300.0)
+        flusher_thread = _start_deferred_push_flusher(
+            radar,
+            stop_event,
+            interval_seconds=300.0,
+            reg_ctx=reg_ctx,
+        )
 
     # 5b. Subscribe to companion plugin findings & auto-resolve events.
     if hasattr(ctx, "subscribe"):
         def _extract_payload(args: tuple[Any, ...], kwargs: dict[str, Any], keys: tuple[str, ...]) -> Optional[dict[str, Any]]:
-            if isinstance(kwargs.get("payload"), dict):
-                return kwargs["payload"]
             if kwargs and any(k in kwargs for k in keys):
                 return dict(kwargs)
+            if isinstance(kwargs.get("payload"), dict):
+                return kwargs["payload"]
             for arg in reversed(args):
                 if isinstance(arg, dict):
                     return arg
@@ -358,6 +389,11 @@ def register(ctx: Any) -> None:
     # 6. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
         stop_event.set()
+        if flusher_thread is not None and flusher_thread.is_alive():
+            try:
+                flusher_thread.join(timeout=2.0)
+            except Exception:
+                pass
         tg_bridge.detach()
         radar.set_telegram_senders(card_sender=None, test_card_sender=None)
         _clear_all_runtime()

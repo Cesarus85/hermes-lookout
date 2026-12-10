@@ -242,19 +242,26 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
     )
 
     br = _as_mapping(data.get("background_radar"))
+    def _str_tuple(val: Any, *, lower: bool = False) -> tuple[str, ...]:
+        if isinstance(val, str):
+            s = val.strip().lower() if lower else val.strip()
+            return (s,) if s else ()
+        if isinstance(val, (list, tuple)):
+            items = [str(x).strip().lower() if lower else str(x).strip() for x in val]
+            return tuple(x for x in items if x)
+        return ()
+
     raw_sources = br.get("sources")
-    if isinstance(raw_sources, (list, tuple)):
-        sources = tuple(str(s).strip().lower() for s in raw_sources if str(s).strip())
+    if isinstance(raw_sources, (list, tuple, str)):
+        sources = _str_tuple(raw_sources, lower=True)
     else:
         sources = DEFAULT_RADAR_SOURCES
-    vault_paths = tuple(str(p).strip() for p in (br.get("markdown_vault_paths") or ()) if str(p).strip())
-    assignees = tuple(str(a).strip().lower() for a in (br.get("assignee_filter") or ()) if str(a).strip())
-    allowlist = tuple(str(s).strip() for s in (br.get("mcp_allowlist") or ()) if str(s).strip())
+    vault_paths = _str_tuple(br.get("markdown_vault_paths"))
+    assignees = _str_tuple(br.get("assignee_filter"), lower=True)
+    allowlist = _str_tuple(br.get("mcp_allowlist"))
     raw_nchan = str(br.get("notify_channel") or "auto").strip().lower()
     notify_channel = raw_nchan if raw_nchan in VALID_NOTIFY_CHANNELS else "auto"
-    agg_profiles = tuple(
-        str(p).strip() for p in (br.get("aggregate_profiles") or ()) if str(p).strip()
-    )
+    agg_profiles = _str_tuple(br.get("aggregate_profiles"))
     radar = BackgroundRadarConfig(
         enabled=_as_bool(br.get("enabled"), False),
         interval_hours=_as_float(br.get("interval_hours"), 12.0, minimum=1.0, maximum=168.0),
