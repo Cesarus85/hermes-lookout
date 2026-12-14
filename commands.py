@@ -13,7 +13,14 @@ from typing import Any, Callable, Optional
 from .background_radar import BackgroundRadar
 from .config import VALID_MODES, VALID_NOTIFY_CHANNELS, ProactiveConfig, parse_quiet_hours
 from .conversation_guard import detect_native_schedule_cards
-from .normalize import fingerprint_text, normalize_text, strip_proposal_boilerplate
+from .normalize import (
+    fingerprint_text,
+    is_redacted_placeholder_text,
+    is_sensitive_proposal,
+    normalize_text,
+    redact_proposal_for_llm,
+    strip_proposal_boilerplate,
+)
 from .store import ProactiveStore, format_timestamp, local_day_start_timestamp
 
 
@@ -79,6 +86,7 @@ class ProactiveController:
         set_mode: Callable[[str], None],
         profile_name_provider: Callable[[], str],
         on_clear_runtime: Callable[[], None],
+        on_shutdown_runtime: Optional[Callable[[], None]] = None,
         radar: Optional[BackgroundRadar] = None,
         set_radar_enabled: Optional[Callable[[bool], None]] = None,
         set_notify_enabled: Optional[Callable[[bool], None]] = None,
@@ -102,6 +110,7 @@ class ProactiveController:
         self._set_mode = set_mode
         self._profile_name_provider = profile_name_provider
         self._on_clear_runtime = on_clear_runtime
+        self._on_shutdown_runtime = on_shutdown_runtime
         self._radar = radar
         self._set_radar_enabled = set_radar_enabled
         self._set_notify_enabled = set_notify_enabled
@@ -122,7 +131,7 @@ class ProactiveController:
 
     # ── Slash command (/lookout) ──────────────────────────────────────────
 
-    def handle_slash(self, raw_args: str = "", **_kwargs: Any) -> str:
+    def handle_slash(self, raw_args: str = "", *, redact_sensitive: bool = False, **_kwargs: Any) -> str:
         tokens = [t for t in (raw_args or "").strip().split() if t]
         sub = tokens[0].lower() if tokens else "status"
 
@@ -150,7 +159,7 @@ class ProactiveController:
             return self._handle_quiet(tokens[1:])
 
         if sub == "inbox":
-            return self._handle_inbox(tokens[1:])
+            return self._handle_inbox(tokens[1:], redact_sensitive=redact_sensitive)
 
         if sub == "scan":
             return self.run_scan_command()
@@ -478,9 +487,9 @@ class ProactiveController:
             f"(channel: `{cfg.notify_channel}`, {limit_str}, respecting quiet hours).{perm_hint}"
         )
 
-    def _handle_inbox(self, args: list[str]) -> str:
+    def _handle_inbox(self, args: list[str], *, redact_sensitive: bool = False) -> str:
         if not args or args[0].lower() == "list":
-            return self.format_inbox()
+            return self.format_inbox(redact_sensitive=redact_sensitive)
         action = args[0].lower()
         if action == "clear":
             count = self._store.clear_open_proposals()
@@ -529,8 +538,12 @@ class ProactiveController:
             if updated is None:
                 return f"Open proposal `#{pid}` not found."
             self._store.reset_unanswered_pushes(now_ts=now_ts)
+            if redact_sensitive:
+                title_display, _, _, _ = redact_proposal_for_llm(updated)
+            else:
+                title_display = str(updated["title"])
             return (
-                f"Snoozed proposal `#{pid}` (**{updated['title']}**) until **{format_timestamp(until_ts)}** — "
+                f"Snoozed proposal `#{pid}` (**{title_display}**) until **{format_timestamp(until_ts)}** — "
                 "it will automatically resurface once the snooze expires."
             )
         if action in {"accept", "dismiss", "decline"} and len(args) >= 2 and args[1].isdigit():
@@ -543,30 +556,58 @@ class ProactiveController:
             self._store.reset_unanswered_pushes(now_ts=now_ts)
             if action == "decline":
                 cfg = self._get_config()
-                core_topic = strip_proposal_boilerplate(str(updated["title"] or "")) or str(updated["title"] or "")
+                days = max(1, int(cfg.conversation_guard.decline_expire_days))
+                raw_title = str(updated["title"] or "")
+                # R04: Sensitive / placeholder-titled proposals use exact fingerprint-only declines
+                # so declining one sensitive email NEVER suppresses unrelated sensitive emails.
+                if is_sensitive_proposal(updated) or is_redacted_placeholder_text(raw_title):
+                    self._store.record_decline(
+                        fingerprint=updated["fingerprint"],
+                        target_key="*",
+                        schedule_norm="",
+                        prompt_norm="",
+                        summary="[Sensitive item — exact match only]",
+                        expire_days=days,
+                        reason="inbox_declined",
+                        now_ts=now_ts,
+                    )
+                    return (
+                        f"Proposal `#{pid}` declined (exact sensitive item suppressed for {days} day(s) "
+                        "in `/lookout declines`; unrelated sensitive items remain unaffected)."
+                    )
+                core_topic = strip_proposal_boilerplate(raw_title) or raw_title
                 self._store.record_decline(
                     fingerprint=updated["fingerprint"],
                     target_key="*",
                     schedule_norm="",
                     prompt_norm=normalize_text(core_topic, strip_numbers=True),
-                    summary=updated["title"],
-                    expire_days=cfg.conversation_guard.decline_expire_days,
+                    summary=raw_title,
+                    expire_days=days,
                     reason="inbox_declined",
                     now_ts=now_ts,
                 )
-                return f"Proposal `#{pid}` permanently declined and saved in `/lookout declines`."
+                return (
+                    f"Proposal `#{pid}` declined; similar topics suppressed for {days} day(s) "
+                    "in `/lookout declines`."
+                )
             if action == "dismiss":
                 return f"Proposal `#{pid}` dismissed."
+            if redact_sensitive:
+                title_display, _, action_display, _ = redact_proposal_for_llm(updated)
+            else:
+                title_display = str(updated["title"])
+                action_display = str(updated["suggested_action"])
             return (
-                f"Proposal `#{pid}` marked as accepted: **{updated['title']}**\n"
-                f"Recommended next step: {updated['suggested_action']}"
+                f"Proposal `#{pid}` marked as accepted: **{title_display}**\n"
+                f"Recommended next step: {action_display}"
             )
         return "Usage: `/lookout inbox [list | accept <id> | snooze <id> <2h|tomorrow> | dismiss <id> | decline <id> | ttl <days|off> | clear]`"
 
-    def format_inbox(self) -> str:
+    def format_inbox(self, *, redact_sensitive: bool = False) -> str:
         now_ts = int(self._now_provider().timestamp())
-        ttl_days = int(self._get_config().background_radar.proposal_expire_days)
-        if ttl_days > 0:
+        cfg = self._get_config()
+        ttl_days = int(cfg.background_radar.proposal_expire_days)
+        if cfg.config_reliable and ttl_days > 0:
             self._store.expire_stale_proposals(max_age_days=ttl_days, now_ts=now_ts)
         items = self._store.list_proposals(state="open", limit=20)
         if not items:
@@ -582,10 +623,16 @@ class ProactiveController:
             )
             prio = str(it.get("priority") or "normal").lower()
             prio_tag = " [HIGH]" if prio == "high" else ""
+            if redact_sensitive:
+                title, reason, suggested, _ = redact_proposal_for_llm(it)
+            else:
+                title = str(it["title"])
+                reason = str(it["reason"])
+                suggested = str(it["suggested_action"])
             lines.append(
-                f"- `#{it['id']}` [{it['source']}, {ts}]{prio_tag} **{it['title']}**{snooze_tag}\n"
-                f"  - *Why:* {it['reason']}\n"
-                f"  - *Suggested:* {it['suggested_action']}"
+                f"- `#{it['id']}` [{it['source']}, {ts}]{prio_tag} **{title}**{snooze_tag}\n"
+                f"  - *Why:* {reason}\n"
+                f"  - *Suggested:* {suggested}"
             )
         lines.append(
             "Actions: `/lookout inbox accept <id>` | `snooze <id> <30m|2h|1d|evening|tomorrow>` | `dismiss <id>` | `decline <id>`"
@@ -711,8 +758,24 @@ class ProactiveController:
         except Exception:
             created_jobs = []
 
-        self._on_clear_runtime()
-        self._store.close()
+        if purge:
+            # R15: Stop background workers/radar BEFORE purging, then permanently seal the store
+            # so no blocked background flusher can reopen ledger.db or recreate the deleted dir.
+            if self._on_shutdown_runtime is not None:
+                try:
+                    self._on_shutdown_runtime()
+                except Exception:
+                    pass
+            elif self._radar is not None:
+                try:
+                    self._radar.shutdown()
+                except Exception:
+                    pass
+            self._on_clear_runtime()
+            self._store.close()
+        else:
+            self._on_clear_runtime()
+            self._store.close()
 
         lines = [f"Teardown for profile `{self._profile_name_provider()}`:"]
         if created_jobs:
@@ -727,6 +790,7 @@ class ProactiveController:
 
         if purge:
             removed = self._store.purge_data_dir()
+            self._store.shutdown()
             if removed:
                 lines.append("- Isolated data directory `plugin-data/hermes-lookout/` deleted completely.")
             else:

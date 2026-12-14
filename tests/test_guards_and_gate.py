@@ -1,4 +1,4 @@
-"""Tests for Modul 1 (ConversationGuard) and Modul 3 (DeliveryGate)."""
+"""Tests for Module 1 (ConversationGuard) and Module 3 (DeliveryGate)."""
 
 from __future__ import annotations
 
@@ -338,7 +338,7 @@ class TestDeliveryGate(unittest.TestCase):
         (self.home / "cron" / "jobs.json").write_text(
             json.dumps({
                 "jobs": [
-                    {"id": "job-rec", "name": "Inbox Watch", "schedule": {"kind": "interval", "minutes": 30}},
+                    {"id": "job-rec", "name": "Inbox Watch", "deliver": "telegram:chat-rec", "schedule": {"kind": "interval", "minutes": 30}},
                     {"id": "job-once", "name": "Flight Checkin", "schedule": {"kind": "once", "run_at": "2026-12-03T10:00:00Z"}, "repeat": 1},
                 ]
             }),

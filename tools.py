@@ -80,7 +80,7 @@ def build_lookout_inbox_handler(controller: ProactiveController):
             return json.dumps({"ok": True, "action": action, "message": controller.format_status()})
 
         if action == "list":
-            return json.dumps({"ok": True, "action": action, "message": controller.format_inbox()})
+            return json.dumps({"ok": True, "action": action, "message": controller.format_inbox(redact_sensitive=True)})
 
         def _parse_pid(raw: Any) -> int | None:
             if raw is None or isinstance(raw, bool):
@@ -96,7 +96,7 @@ def build_lookout_inbox_handler(controller: ProactiveController):
             pid = _parse_pid(pid_raw)
             if pid is None:
                 return json.dumps({"ok": False, "error": f"action='{action}' requires an integer proposal_id."})
-            msg = controller.handle_slash(f"inbox {action} {pid}")
+            msg = controller.handle_slash(f"inbox {action} {pid}", redact_sensitive=True)
             ok = msg.startswith(f"Proposal `#{pid}` ") and not msg.endswith("not found.")
             return json.dumps({"ok": ok, "action": action, "proposal_id": pid, "message": msg})
 
@@ -106,7 +106,7 @@ def build_lookout_inbox_handler(controller: ProactiveController):
                 return json.dumps({"ok": False, "error": "action='snooze' requires an integer proposal_id."})
             if not duration:
                 return json.dumps({"ok": False, "error": "action='snooze' requires a duration (e.g. '2h', 'tomorrow')."})
-            msg = controller.handle_slash(f"inbox snooze {pid} {duration}")
+            msg = controller.handle_slash(f"inbox snooze {pid} {duration}", redact_sensitive=True)
             ok = msg.startswith("Snoozed proposal")
             return json.dumps({
                 "ok": ok,

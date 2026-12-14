@@ -7,7 +7,8 @@ deliveries until the user explicitly switches to ``suggest`` or ``full``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+import sys
 from typing import Any, Mapping, Optional, Tuple
 
 VALID_MODES = frozenset({"off", "shadow", "suggest", "full"})
@@ -153,6 +154,7 @@ class ProactiveConfig:
     delivery_gate: DeliveryGateConfig = field(default_factory=DeliveryGateConfig)
     background_radar: BackgroundRadarConfig = field(default_factory=BackgroundRadarConfig)
     shadow_log_limit: int = 500
+    config_reliable: bool = True
 
     @property
     def is_off(self) -> bool:
@@ -203,7 +205,11 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveConfig:
+def load_proactive_config(
+    raw: Optional[Mapping[str, Any]] = None,
+    *,
+    config_reliable: bool = True,
+) -> ProactiveConfig:
     """Build a validated :class:`ProactiveConfig` from raw plugin settings."""
     data = _as_mapping(raw)
     raw_mode = str(data.get("mode", "shadow") or "shadow").strip().lower()
@@ -301,16 +307,169 @@ def load_proactive_config(raw: Optional[Mapping[str, Any]] = None) -> ProactiveC
         delivery_gate=gate,
         background_radar=radar,
         shadow_log_limit=shadow_log_limit,
+        config_reliable=bool(config_reliable),
     )
 
 
+def _is_failed_config_read(obj: Any) -> bool:
+    """Detect Hermes ``FailedConfigRead`` dict subclasses without depending on host internals (A04)."""
+    if obj is None:
+        return False
+    if getattr(obj, "read_error", None) is not None:
+        return True
+    return type(obj).__name__ == "FailedConfigRead"
+
+
+def _read_host_config_checked(ctx: Any) -> tuple[Optional[Mapping[str, Any]], bool]:
+    """Read host config readonly (if loaded) and detect silent ``FailedConfigRead`` behind ``ctx.get_config()`` (A04).
+
+    Hermes's ``PluginContext.get_config()`` converts a ``FailedConfigRead`` into default values
+    without raising, which would otherwise expose default ``proposal_expire_days=7`` and
+    irreversibly expire proposals when the user disabled TTL.
+    """
+    is_hermes_ctx = type(ctx).__module__.startswith("hermes_cli")
+    checked_fns: set[int] = set()
+    first_valid: Optional[Mapping[str, Any]] = None
+
+    for mod_name in ("hermes_cli.plugins", "hermes_cli.config"):
+        mod = sys.modules.get(mod_name)
+        if mod is None and is_hermes_ctx and mod_name == "hermes_cli.config":
+            try:
+                import importlib
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                mod = None
+        if mod is None:
+            continue
+        loader = getattr(mod, "load_config_readonly", None)
+        if not callable(loader) or id(loader) in checked_fns:
+            continue
+        checked_fns.add(id(loader))
+        try:
+            host_cfg = loader()
+        except Exception:
+            return None, False
+        if not isinstance(host_cfg, Mapping) or _is_failed_config_read(host_cfg):
+            return None, False
+        if first_valid is None:
+            first_valid = host_cfg
+    return first_valid, True
+
+
+def _extract_legacy_plugin_config(host_cfg: Optional[Mapping[str, Any]], ctx: Any) -> Mapping[str, Any]:
+    """Return the read-only legacy ``plugins.entries.<id>.config`` mapping when present."""
+    if not isinstance(host_cfg, Mapping):
+        return {}
+    plugins_sec = host_cfg.get("plugins")
+    if not isinstance(plugins_sec, Mapping):
+        return {}
+    entries = plugins_sec.get("entries")
+    if not isinstance(entries, Mapping):
+        return {}
+    candidates: list[str] = []
+    ctx_pid = getattr(ctx, "plugin_id", None)
+    if isinstance(ctx_pid, str) and ctx_pid.strip():
+        candidates.append(ctx_pid.strip())
+    if "hermes-lookout" not in candidates:
+        candidates.append("hermes-lookout")
+    for key in candidates:
+        entry = entries.get(key)
+        if isinstance(entry, Mapping):
+            legacy = entry.get("config")
+            if isinstance(legacy, Mapping):
+                return legacy
+    return {}
+
+
+_CONFIG_UNSET = object()
+_NULLABLE_SECTION_LEAVES: frozenset[tuple[str, str]] = frozenset({
+    ("delivery_gate", "quiet_hours"),
+})
+_EXPIRY_SENSITIVE_LEAVES: frozenset[tuple[str, str]] = frozenset({
+    ("background_radar", "proposal_expire_days"),
+    ("conversation_guard", "decline_expire_days"),
+})
+_NESTED_SECTION_KEYS: dict[str, tuple[str, ...]] = {
+    "conversation_guard": tuple(f.name for f in fields(ConversationGuardConfig)),
+    "delivery_gate": tuple(f.name for f in fields(DeliveryGateConfig)),
+    "background_radar": tuple(f.name for f in fields(BackgroundRadarConfig)),
+}
+
+
 def read_config_from_ctx(ctx: Any) -> ProactiveConfig:
-    """Read live plugin settings from a Hermes ``PluginContext`` without mutating anything."""
-    raw = {
-        "mode": ctx.get_config("mode", "shadow"),
-        "conversation_guard": ctx.get_config("conversation_guard", {}),
-        "delivery_gate": ctx.get_config("delivery_gate", {}),
-        "background_radar": ctx.get_config("background_radar", {}),
-        "shadow_log_limit": ctx.get_config("shadow_log_limit", 500),
-    }
-    return load_proactive_config(raw)
+    """Read live plugin settings from a Hermes ``PluginContext`` without mutating anything.
+
+    Merges partial ``settings.<section>`` subtrees with leaf fallbacks from Hermes's legacy
+    ``config.<section>.<leaf>`` subtree via official dotted ``ctx.get_config()`` lookups so
+    partially migrated configs behave identically in runtime, slash commands, background tasks,
+    and dashboard (F02). Explicit YAML ``null`` values on non-nullable leaves fall back to any
+    non-null legacy ``config`` value; explicit ``null`` on expiry TTL fields without a legacy
+    value marks ``config_reliable=False`` so TTL expiry never runs on fallback defaults (A04/F02).
+    """
+    host_cfg, reliable = _read_host_config_checked(ctx)
+    legacy_cfg = _extract_legacy_plugin_config(host_cfg, ctx)
+    raw: dict[str, Any] = {}
+
+    for scalar_key, default in (("mode", "shadow"), ("shadow_log_limit", 500)):
+        try:
+            val = ctx.get_config(scalar_key, default)
+        except Exception:
+            reliable = False
+            val = default
+        if _is_failed_config_read(val):
+            reliable = False
+            val = default
+        if val is None and legacy_cfg.get(scalar_key) is not None:
+            val = legacy_cfg.get(scalar_key)
+        raw[scalar_key] = val
+
+    for sec_key, leaf_names in _NESTED_SECTION_KEYS.items():
+        try:
+            sec_val = ctx.get_config(sec_key, _CONFIG_UNSET)
+        except Exception:
+            reliable = False
+            sec_val = _CONFIG_UNSET
+        if _is_failed_config_read(sec_val):
+            reliable = False
+            sec_val = _CONFIG_UNSET
+
+        raw_legacy_sec = legacy_cfg.get(sec_key)
+        legacy_sec: Mapping[str, Any] = raw_legacy_sec if isinstance(raw_legacy_sec, Mapping) else {}
+        if raw_legacy_sec is not None and not isinstance(raw_legacy_sec, Mapping):
+            reliable = False
+
+        merged_sec: dict[str, Any] = {}
+        if sec_val is _CONFIG_UNSET or sec_val is None:
+            pass
+        elif isinstance(sec_val, Mapping):
+            merged_sec = dict(sec_val)
+        else:
+            # Corrupt/ambiguous non-mapping value for a structured config block -> fail closed.
+            reliable = False
+
+        # F02: Fill any leaf missing from a partially migrated settings.<sec> dict via dotted
+        # ctx.get_config("<sec>.<leaf>"), which Hermes resolves with settings -> legacy config fallback.
+        for leaf in leaf_names:
+            if leaf not in merged_sec:
+                try:
+                    leaf_val = ctx.get_config(f"{sec_key}.{leaf}", _CONFIG_UNSET)
+                except Exception:
+                    reliable = False
+                    continue
+                if _is_failed_config_read(leaf_val):
+                    reliable = False
+                    continue
+                if leaf_val is not _CONFIG_UNSET:
+                    merged_sec[leaf] = leaf_val
+
+            # Handle explicit YAML null values on non-nullable leaves inside partial migrations.
+            if leaf in merged_sec and merged_sec[leaf] is None and (sec_key, leaf) not in _NULLABLE_SECTION_LEAVES:
+                leg_leaf = legacy_sec.get(leaf)
+                if leg_leaf is not None:
+                    merged_sec[leaf] = leg_leaf
+                elif (sec_key, leaf) in _EXPIRY_SENSITIVE_LEAVES:
+                    reliable = False
+
+        raw[sec_key] = merged_sec
+
+    return load_proactive_config(raw, config_reliable=reliable)

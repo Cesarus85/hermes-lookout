@@ -1,4 +1,4 @@
-"""Modul 1: Conversational proactivity, duplicate/decline guard, approval fallback,
+"""Module 1: Conversational proactivity, duplicate/decline guard, approval fallback,
 and local-model phantom-schedule detection.
 
 All behaviour is strictly gated by ``ProactiveConfig.mode`` and never mutates
@@ -86,7 +86,7 @@ class TurnTracker:
 
 
 class ConversationGuard:
-    """Implements Modul 1 hooks and prompt section with zero external state writes."""
+    """Implements Module 1 hooks and prompt section with zero external state writes."""
 
     def __init__(
         self,
@@ -363,21 +363,27 @@ class ConversationGuard:
 
         proposal: Optional[PendingProposal] = None
         with self._lock:
-            for key in filter(None, (tool_call_id, session_id)):
-                if key in self._pending:
-                    proposal = self._pending.pop(key)
-                    # Clean up sibling keys pointing to the same proposal
+            if tool_call_id and tool_call_id in self._pending:
+                proposal = self._pending.pop(tool_call_id)
+                for k in [k for k, v in self._pending.items() if v is proposal]:
+                    self._pending.pop(k, None)
+            elif session_id and session_id in self._pending:
+                candidate = self._pending[session_id]
+                # Avoid popping an unrelated overlapping call whose tool_call_id differs.
+                if not tool_call_id or not candidate.tool_call_id or candidate.tool_call_id == tool_call_id:
+                    proposal = self._pending.pop(session_id)
                     for k in [k for k, v in self._pending.items() if v is proposal]:
                         self._pending.pop(k, None)
-                    break
 
-        # Support both our fallback proposals and native #158289 single/batched schedule cards.
+        # Support structured single/batched schedule cards even when a pending proposal was
+        # also tracked for this tool call or session (M14).
         raw_jobs = kwargs.get("jobs")
-        if proposal is None and isinstance(raw_jobs, (list, tuple)) and raw_jobs:
+        if isinstance(raw_jobs, (list, tuple)) and raw_jobs:
             kind = str(kwargs.get("kind") or "").lower()
             pattern_key = str(kwargs.get("pattern_key") or "").lower()
-            if kind in {"", "schedule", "schedule_edit"} or "cron" in pattern_key:
+            if kind in {"", "schedule", "schedule_edit"} or "cron" in pattern_key or proposal is not None:
                 declined_items: list[PendingProposal] = []
+                seen_batch_keys: set[tuple[str, str]] = set()
                 for entry in raw_jobs:
                     if not isinstance(entry, Mapping):
                         continue
@@ -393,10 +399,16 @@ class ConversationGuard:
                     jdesc = f"{jname}: {jprompt}".strip(": ") if (jname and jprompt) else (jname or jprompt)
                     if not jdesc:
                         continue
+                    jfp = fingerprint_text(jdesc, strip_numbers=True)
+                    jsched = canonicalize_schedule(entry.get("schedule"))
+                    dedup_key = (jfp, jsched)
+                    if dedup_key in seen_batch_keys:
+                        continue
+                    seen_batch_keys.add(dedup_key)
                     declined_items.append(PendingProposal(
-                        fingerprint=fingerprint_text(jdesc, strip_numbers=True),
+                        fingerprint=jfp,
                         target_key="*",
-                        schedule_norm=canonicalize_schedule(entry.get("schedule")),
+                        schedule_norm=jsched,
                         prompt_norm=normalize_text(jprompt or jdesc, strip_numbers=True),
                         summary=(jname or jdesc)[:120],
                         action="create",

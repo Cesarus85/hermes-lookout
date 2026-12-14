@@ -495,8 +495,10 @@ class TestV121LogicAudit(unittest.TestCase):
             hermes_home_provider=lambda: self.tmp,
             now_provider=lambda: self.now_dt,
         )
-        self.assertEqual(gate._resolve_target_key(job_id="job-tg", fallback_platform=""), "telegram")
-        self.assertEqual(gate._resolve_target_key(job_id="job-wa", fallback_platform=""), "whatsapp")
+        # H01: Preserve full recipient identity for explicit deliver targets and conservative
+        # per-job fallback when origin only provides a bare platform name without chat_id.
+        self.assertEqual(gate._resolve_target_key(job_id="job-tg", fallback_platform=""), "telegram:12345")
+        self.assertEqual(gate._resolve_target_key(job_id="job-wa", fallback_platform=""), "whatsapp:job:job-wa")
 
         # Repeat streak resets when job emits [SILENT] (with repeat_threshold=2: 2nd identical adds notice, 3rd suppresses!)
         r1 = gate.transform_cron_output(response_text="Disk usage 92% alert!", session_id="s1")

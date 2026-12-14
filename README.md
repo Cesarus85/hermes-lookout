@@ -2,7 +2,7 @@
 
 # hermes-lookout
 
-A modular, zero-dependency, **zero-residue proactivity guard, anti-noise delivery gate, and 0-token read-only background radar for [Hermes Agent](https://github.com/NousResearch/hermes-agent)**.
+A modular, **zero-residue proactivity guard, anti-noise delivery gate, and 0-token read-only background radar for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** with zero mandatory third-party dependencies.
 
 `hermes-lookout` keeps a quiet eye ahead without burning background LLM tokens, spamming your chat, or ever mutating your core Hermes profile files. Install it in one command, start safely in silent `shadow` mode, control everything in natural language or `/lookout`, and remove it cleanly without leaving a single trace.
 
@@ -18,7 +18,7 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 4. **Background LLM burn** — continuous LLM-driven polling loops waste API credits or local GPU cycles when nothing happened.
 5. **Profile pollution** — editing `SOUL.md`, `MEMORY.md`, or `cron/jobs.json` makes experiments painful to roll back.
 
-`hermes-lookout` solves all five cleanly in pure Python stdlib — and pairs seamlessly with [`hermes-lookout-comms`](https://github.com/Cesarus85/hermes-lookout-comms) for strictly read-only Email (including near-instant `IMAP IDLE`) and Calendar monitoring.
+`hermes-lookout` solves all five cleanly using the Python standard library and official Hermes plugin APIs — and pairs seamlessly with [`hermes-lookout-comms`](https://github.com/Cesarus85/hermes-lookout-comms) for strictly read-only Email (including near-real-time `IMAP IDLE`) and Calendar monitoring.
 
 ---
 
@@ -27,13 +27,15 @@ Making an AI agent truly proactive without turning it into a spam bot is hard. M
 - **Never modifies your core profile files:** `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, and unrelated keys in `config.yaml` remain byte-for-byte untouched. Plugin settings are stored only under `plugins.entries.hermes-lookout.settings` via Hermes's own config writer (`ctx.set_config` from `/lookout` or Desktop **Settings → Plugins**); the Web Dashboard & Desktop API never rewrites `config.yaml` directly and never modifies sibling plugin settings.
 - **In-memory hooks, tools & prompt sections:** All runtime hooks, tools, slash commands, and system-prompt additions vanish immediately when you run `hermes plugins disable hermes-lookout`.
 - **Isolated storage:** All persistent plugin data lives exclusively in `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and is completely wiped by `hermes lookout teardown --purge`.
-- **Pure Python standard library:** Zero `pip` dependencies (no `PyYAML`, no third-party packages; Dashboard config reads use Hermes's public `hermes_cli.config.load_config_readonly()`). Passes `hermes plugins validate` with `security scan — safe` and `no core override`.
+- **Dependency Policy & Execution Model:** Pure Python standard library and officially documented Hermes plugin APIs, with **no mandatory third-party `pip` dependencies** (Dashboard config reads use Hermes's public `hermes_cli.config.load_config_readonly()`). Optional integration-specific libraries provided by the Hermes host (`fastapi` / `pydantic` for the Web Dashboard API router and `python-telegram-bot` lazy-imported inside `ctx.register_telegram_handler()` for Telegram inline buttons) degrade gracefully when absent. Passes `hermes plugins validate` with `security scan — safe` and `no core override`. *(Full Telegram inline buttons run under Hermes's default `plugins.isolation: in_process`; under `plugins.isolation: host`, `hermes-lookout` skips only native Telegram button registration while all core guard, delivery gate, radar, inbox, and event-bus features continue operating.)*
 - **Safe default (`shadow` mode):** Installing and enabling the plugin changes **nothing** in your chats or cron deliveries until you explicitly switch to `suggest` or `full`.
 - **Streaming-safe & voice-safe:** Never sets `hold_stream=True` on interactive chats and stays 100% passive on `api_server`/voice/CarPlay surfaces.
 
 ---
 
-## Features Explained (`v1.2.3`)
+## Features Explained (`v1.2.4`)
+
+*(See [CHANGELOG.md](CHANGELOG.md) for full release notes and upgrade details.)*
 
 ### 1. Conversation Guard (`conversation_guard`)
 Protects interactive chats whenever scheduling or reminders come up:
@@ -55,7 +57,7 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
 - **`markdown_tasks`:** Reads Markdown/Obsidian task vaults read-only (with auto-discovery for `family-brain/config.json`) to surface overdue tasks, upcoming deadlines without reminders, and tight schedule clashes.
 - **`mcp_sources` *(optional)*:** Runs only explicitly allowlisted, code-enforced read-only MCP tools (blocks mutating verbs).
 - **Multi-Profile Escalation Funnel (`/lookout funnel add <profile>`):** Optionally aggregates open radar findings from sibling Hermes profiles (e.g. `work`, `ops`) strictly read-only (`?mode=ro`) into one central inbox — never writing to peer profiles.
-- **Companion Event-Bus (`hermes-lookout-comms:finding` & `:resolve`):** Automatically ingests Email & Calendar findings from [`hermes-lookout-comms`](https://github.com/Cesarus85/hermes-lookout-comms) (sanitizing control characters/whitespace and capping field lengths before storage or chat context) through the exact same decline filter, date-aware deduplication, quiet hours, snooze, adaptive silence, and delivery pipeline.
+- **Companion Event-Bus (`hermes-lookout-comms:finding`, `:resolve` & `hermes-lookout:ack`):** Automatically ingests Email & Calendar findings from [`hermes-lookout-comms`](https://github.com/Cesarus85/hermes-lookout-comms) (sanitizing control characters/whitespace, preserving multi-member group links, and emitting asynchronous delivery/resolve acknowledgements) through the exact same decline filter (protecting distinct sensitive redacted items via stable `external_id`), date-aware deduplication, quiet hours, snooze, adaptive silence, and delivery pipeline.
 
 ### 3. Natural-Language Control, Adaptive Silence & Self-Cleaning Inbox
 - **Natural-Language Agent Tool (`lookout_inbox`):** No need to memorize slash commands — just say *"Show my Lookout inbox"*, *"Snooze #12 until tomorrow"*, *"Decline proposal 5"*, or *"Set quiet hours to 23:00-07:00"* in normal chat. Strictly bounded to local `plugin-data/` and plugin config.
@@ -88,13 +90,13 @@ Scans for genuine follow-ups using **zero LLM tokens** via Hermes's native idle-
 - **Live Quiet Hours (`/lookout quiet`):** Adjust quiet hours directly in chat (e.g. `/lookout quiet 23:00-07:00` or `/lookout quiet off`) without editing YAML.
 - **Automatic Inbox Housekeeping (Auto-Resolve & Auto-TTL):**
   - Open proposals close automatically (`resolved`) when a mail is read, a calendar event passes (`hermes-lookout-comms:resolve`), a Markdown task is marked done, or a failing cron job recovers (fail-safe: only when the source scanned cleanly).
-  - Unattended open proposals automatically expire (`expired`) after `proposal_expire_days` (default **7 days**, adjustable via `/lookout inbox ttl <days|off>`) without ever re-triggering for the same fingerprint. Actively snoozed items are protected until their snooze time passes.
+  - Unattended open proposals automatically expire (`expired`) after `proposal_expire_days` (default **7 days**, adjustable via `/lookout inbox ttl <days|off>`) without ever re-triggering for the same fingerprint. Actively snoozed items are protected until their snooze time passes, and TTL expiration fails closed (skipping cleanup) whenever host config reads fail (`FailedConfigRead`) or leave TTL ambiguously unset (`null`), while merging legacy `config` and modern `settings` subtrees consistently across runtime, slash commands, background tasks, and Web Dashboard.
 
 ### 4. Anti-Noise Delivery Gate (`delivery_gate`)
 Guards agent-backed cron runs from spamming your chat:
 
 - **Repeat Suppression:** After *N* identical normalized outputs (default `3`, ignoring changing numbers/timestamps), appends a one-time pause hint and mutes further identical runs to `[SILENT]`. Resets automatically when the output meaningfully changes.
-- **Per-Target Daily Budget + Quiet Hours + Held Digest:** Atomic SQLite ledger (`BEGIN IMMEDIATE`) per destination. Overflow and quiet-hour updates (`22:00-07:30` default) are held cleanly and appended as a compact digest to the next allowed message.
+- **Per-Recipient Daily Budget + Quiet Hours + Held Digest:** Atomic SQLite ledger (`BEGIN IMMEDIATE`) keyed to the verified live recipient and thread/topic (matching Hermes's live Home Channel and thread-ID resolution). Overflow and quiet-hour updates (`22:00-07:30` default) are held cleanly and appended as a compact digest only to the same verified recipient — never leaking held items across a Home Channel or topic change, and refusing digest flush when a dynamic recipient cannot be verified unambiguously.
 - **Fail-Open Safety Bypass:** `[CRON_FAILURE]`, observed tool errors, and explicit one-shot reminders are **never** suppressed.
 
 ---
@@ -139,7 +141,7 @@ hermes --profile <profile-name> plugins install hermes-lookout
 | `/lookout inbox accept <id>` | Mark a proposal as accepted and show its recommended next step |
 | `/lookout inbox snooze <id> <spec>` | Defer a proposal (`30m`, `2h`, `1d`, `afternoon`, `evening`, `tomorrow`, `week`, `HH:MM`) |
 | `/lookout inbox dismiss <id>` | Hide a proposal once |
-| `/lookout inbox decline <id>` | Permanently decline a topic and remember it in `/lookout declines` |
+| `/lookout inbox decline <id>` | Decline a proposal and suppress similar topics for `decline_expire_days` (default 30d) in `/lookout declines` |
 | `/lookout inbox ttl [1..365\|off]` | Configure automatic expiration of old open inbox items (default `7` days) |
 | `/lookout quiet [HH:MM-HH:MM\|off]` | View or update quiet hours live |
 | `/lookout scan` | Trigger a read-only background radar scan immediately |
@@ -173,7 +175,16 @@ hermes lookout mode suggest
 | **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout/ledger.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout.settings` via Hermes's own config writer (`ctx.set_config` / `config_schema`). The dashboard API never writes `config.yaml` and never modifies sibling plugins. Never mutates `SOUL.md`, `MEMORY.md`, `USER.md`, `cron/jobs.json`, `state.db`, or `auth.json`. |
 | **Local files read (read-only)** | `cron/jobs.json`, `state.db` (`?mode=ro`), optional Markdown task vaults, optional sibling profile `ledger.db` (`?mode=ro`), optional `hermes-lookout-comms/comms.db` (`?mode=ro`), and active config via Hermes's public `hermes_cli.config.load_config_readonly()`. Never reads `.env`, `auth.json`, keychains, or third-party token files directly. |
 | **External network calls** | None during core scanning/gating. Optional Telegram inline cards use your already-configured Hermes Telegram adapter; optional Dashboard Google Calendar discovery delegates to `hermes-lookout-comms` via Hermes's managed `oauth:` grant (`credentialed_provider_request`). |
+| **Sensitive content redaction** | Proposals flagged `sensitive` (or matching banking/IBAN, PIN/OTP, password-reset, medical/lab, or payroll patterns — including pre-upgrade DB rows and peer-profile aggregations) are redacted before any automatic LLM prompt injection or model-facing tool response (desktop context nudge, overnight catch-up, gateway fallback brief, peer-profile aggregation, Telegram `Handle` prompt, and all `lookout_inbox` actions including `list`, `accept`, and `snooze`). Local `/lookout inbox` and the local Web Dashboard preserve full readability; direct 0-token Telegram Bot API cards bypass the LLM (and `hermes-lookout-comms` already redacts sensitive payloads before emitting on the event bus). |
 | **Safe default** | Starts in `shadow` mode (0 user-facing messages, 0 background LLM tokens). Cleanly removable via `hermes lookout teardown --purge`. |
+
+---
+
+## Upgrade & Backward Compatibility
+
+- **In-place SQLite upgrades:** Existing SQLite databases are upgraded in place through additive migrations (`sensitive`, `external_id`, `proposal_members`, and recipient-scoped digest tracking). Existing proposals, declines, and snoozes are retained. Delivery budgets now use recipient-specific keys. Legacy platform-wide delivery counters are not carried over to individual recipient budgets, and legacy held digests are not automatically forwarded to newly resolved recipients.
+- **Configuration compatibility:** Both modern `plugins.entries.hermes-lookout.settings` and legacy `plugins.entries.hermes-lookout.config` subtrees (including partially migrated configurations) are read consistently across runtime, slash commands, background tasks, and the Web Dashboard without mutating foreign or legacy keys.
+- **Companion pairing:** Fully compatible with `hermes-lookout-comms` (`v1.3.2` recommended for end-to-end asynchronous `hermes-lookout:ack` delivery confirmation).
 
 ---
 

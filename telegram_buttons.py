@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from .commands import ProactiveController
 from .config import ProactiveConfig
+from .normalize import redact_proposal_for_llm
 from .store import ProactiveStore
 
 CALLBACK_PREFIX = "lookout:"
@@ -224,12 +225,20 @@ def _to_ptb_markup(rows: Sequence[Sequence[tuple[str, str]]]) -> Any:
 
 def _format_handle_prompt(proposal: Mapping[str, Any]) -> str:
     pid = int(proposal["id"])
+    safe_title, safe_reason, safe_suggested, was_redacted = redact_proposal_for_llm(proposal)
+    privacy_note = (
+        "NOTE: Sensitive header details were withheld from automatic model context; ask the user "
+        "to inspect `/lookout inbox` or their mail client and share only what they want to act on.\n"
+        if was_redacted
+        else ""
+    )
     return (
         f"[hermes-lookout action — user tapped Handle on #{pid}]\n"
         "The user tapped 'Handle' on this Lookout finding in Telegram and wants to discuss or act on it now.\n"
-        f"- Proposal #{pid} [{proposal.get('source', 'radar')}]: {proposal.get('title', '')}\n"
-        f"- Why: {proposal.get('reason', '')}\n"
-        f"- Suggested: {proposal.get('suggested_action', '')}\n\n"
+        f"- Proposal #{pid} [{proposal.get('source', 'radar')}]: {safe_title}\n"
+        f"- Why: {safe_reason}\n"
+        f"- Suggested: {safe_suggested}\n\n"
+        f"{privacy_note}"
         "Briefly summarize this item in the user's preferred language and ask how they would like to proceed "
         "(e.g. check/add to calendar, draft a reply, or create a reminder). "
         "IMPORTANT: Do NOT execute any write, send, or cronjob tools until the user confirms."
@@ -278,7 +287,10 @@ class TelegramButtonBridge:
         """Return ``factory(app, adapter)`` for ``ctx.register_telegram_handler``."""
 
         def _lookout_telegram_factory(app: Any, adapter: Any = None) -> None:
-            from telegram.ext import CallbackQueryHandler
+            try:
+                from telegram.ext import CallbackQueryHandler
+            except ImportError:
+                return
 
             loop: Optional[asyncio.AbstractEventLoop] = None
             try:
@@ -497,10 +509,11 @@ class TelegramButtonBridge:
 
         if parsed.action == "decline":
             self._controller.handle_slash(f"inbox decline {pid}")
-            await self._safe_answer(query, f"🚫 Declined #{pid} permanently")
+            days = max(1, int(self._get_config().conversation_guard.decline_expire_days))
+            await self._safe_answer(query, f"🚫 Declined #{pid} (suppressed {days}d)")
             await self._update_card_message(
                 query,
-                status_line=f"#{pid}: 🚫 Declined permanently",
+                status_line=f"#{pid}: 🚫 Declined (suppressed {days}d)",
                 proposal_id=pid,
             )
             return

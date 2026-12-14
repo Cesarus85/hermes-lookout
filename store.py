@@ -23,6 +23,7 @@ from .normalize import (
     decline_topic_tokens,
     extract_canonical_date_markers,
     extract_entity_anchors,
+    is_redacted_placeholder_text,
     meaningful_tokens,
     normalize_text,
     shared_meaningful_token_count,
@@ -107,7 +108,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     fingerprint TEXT NOT NULL UNIQUE,
     source TEXT NOT NULL,             -- cron_health | recent_sessions | car_sessions | markdown_tasks | mcp:<server>
     title TEXT NOT NULL,
-    reason TEXT NOT NULL,             -- explicit "Warum?" explanation
+    reason TEXT NOT NULL,             -- explicit "Why?" explanation
     suggested_action TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'open', -- open | accepted | dismissed | declined | resolved | expired
     created_at INTEGER NOT NULL,
@@ -115,10 +116,27 @@ CREATE TABLE IF NOT EXISTS proposals (
     notified_at INTEGER,
     desktop_shown_at INTEGER,
     snooze_until INTEGER,
-    priority TEXT NOT NULL DEFAULT 'normal'
+    priority TEXT NOT NULL DEFAULT 'normal',
+    sensitive INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_state
     ON proposals (state, created_at);
+
+CREATE TABLE IF NOT EXISTS proposal_members (
+    proposal_id INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    suggested_action TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    sensitive INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (proposal_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_proposal_members_fp
+    ON proposal_members (fingerprint);
 
 CREATE TABLE IF NOT EXISTS radar_pushes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,6 +194,10 @@ def _chmod_safe(path: Path, mode: int) -> None:
         pass
 
 
+class StoreClosedError(RuntimeError):
+    """Raised when a permanently shut down store is accessed by a late worker."""
+
+
 class ProactiveStore:
     """Thread-safe, profile-isolated SQLite ledger for hermes-lookout."""
 
@@ -184,9 +206,17 @@ class ProactiveStore:
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._active_dir: Optional[Path] = None
+        self._closed_permanently: bool = False
+
+    @property
+    def is_shutdown(self) -> bool:
+        with self._lock:
+            return self._closed_permanently
 
     @property
     def data_dir(self) -> Path:
+        if self._closed_permanently:
+            raise StoreClosedError("ProactiveStore has been shut down.")
         if self._explicit_dir is not None:
             self._explicit_dir.mkdir(parents=True, exist_ok=True)
             _chmod_safe(self._explicit_dir, 0o700)
@@ -199,6 +229,8 @@ class ProactiveStore:
 
     def _connect(self) -> sqlite3.Connection:
         with self._lock:
+            if self._closed_permanently:
+                raise StoreClosedError("ProactiveStore has been shut down.")
             target_dir = self.data_dir
             if self._conn is not None and self._active_dir == target_dir:
                 return self._conn
@@ -228,7 +260,7 @@ class ProactiveStore:
                 conn.isolation_level = None
             conn.row_factory = sqlite3.Row
             conn.executescript(_SCHEMA_SQL)
-            # Forward-compatible migrations for existing v0.2.x / v0.3.x databases
+            # Forward-compatible migrations for existing v0.2.x / v0.3.x / v1.2.x databases
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
             if "notified_at" not in cols:
                 conn.execute("ALTER TABLE proposals ADD COLUMN notified_at INTEGER")
@@ -238,6 +270,10 @@ class ProactiveStore:
                 conn.execute("ALTER TABLE proposals ADD COLUMN snooze_until INTEGER")
             if "priority" not in cols:
                 conn.execute("ALTER TABLE proposals ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
+            if "sensitive" not in cols:
+                conn.execute("ALTER TABLE proposals ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0")
+            if "external_id" not in cols:
+                conn.execute("ALTER TABLE proposals ADD COLUMN external_id TEXT NOT NULL DEFAULT ''")
             dec_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(declines)").fetchall()}
             if "reason" not in dec_cols:
                 conn.execute("ALTER TABLE declines ADD COLUMN reason TEXT NOT NULL DEFAULT 'user_denied'")
@@ -255,6 +291,12 @@ class ProactiveStore:
                     pass
                 self._conn = None
                 self._active_dir = None
+
+    def shutdown(self) -> None:
+        """Permanently close the store so late workers after unload cannot reopen or recreate it."""
+        with self._lock:
+            self._closed_permanently = True
+            self.close()
 
     def purge_data_dir(self) -> bool:
         """Close DB and delete the plugin's entire data directory. Returns True if removed."""
@@ -315,6 +357,7 @@ class ProactiveStore:
         summary_text: str = "",
         target_key: str = "",
         similarity_threshold: float = 0.78,
+        semantic: bool = True,
         now_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         now = int(time.time() if now_ts is None else now_ts)
@@ -332,6 +375,13 @@ class ProactiveStore:
                 (now,),
             ).fetchall()
 
+        # R04: Generic redaction placeholders must NEVER trigger semantic suppression across
+        # independent sensitive items; only exact fingerprint matches apply.
+        allow_semantic = bool(
+            semantic
+            and not is_redacted_placeholder_text(summary_text)
+            and not is_redacted_placeholder_text(prompt_text)
+        )
         cand_summary_core = strip_proposal_boilerplate(summary_text)
         cand_prompt_core = strip_proposal_boilerplate(prompt_text)
         cand_summary_toks = decline_topic_tokens(summary_text)
@@ -346,8 +396,17 @@ class ProactiveStore:
                 continue
             if row["fingerprint"] == fingerprint or row["fingerprint"] == fingerprint[:64]:
                 return dict(row)
+            if not allow_semantic:
+                continue
             row_summary_raw = str(row["summary"] or "")
             row_prompt_raw = str(row["prompt_norm"] or "")
+            if (
+                not row_prompt_raw.strip()
+                or is_redacted_placeholder_text(row_summary_raw)
+                or is_redacted_placeholder_text(row_prompt_raw)
+            ):
+                # Exact-match-only or legacy redacted-placeholder decline row (R04).
+                continue
             if (
                 cand_dates[0]
                 and (row_summary_raw or row_prompt_raw)
@@ -529,6 +588,7 @@ class ProactiveStore:
         max_digest_items: int,
         local_day_start_ts: int,
         commit_changes: bool = True,
+        allow_digest_flush: bool = True,
         now_ts: Optional[int] = None,
     ) -> DeliveryDecision:
         """Atomically evaluate daily budget and quiet hours for *target_key*.
@@ -538,16 +598,33 @@ class ProactiveStore:
         """
         now = int(time.time() if now_ts is None else now_ts)
         expire_cutoff = now - max(1, max_hold_hours) * 3600
+        # R09: Strictly isolate destination keys. Legacy pre-H01 bare platform rows (e.g. "telegram")
+        # lack recipient/thread identity and MUST NEVER be flushed to a recipient-scoped target —
+        # even for the same job_id, which may have been retargeted from Chat A to Chat B.
+        target_where = "target_key = ?"
+        target_params: tuple[Any, ...] = (target_key,)
+
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if commit_changes and ":" in target_key:
+                    # Housekeeping only: expire stale legacy bare-platform held rows past max_hold_hours
+                    # without ever flushing them into any recipient-scoped digest.
+                    conn.execute(
+                        """
+                        UPDATE deliveries
+                        SET state = 'expired', reason = 'max_hold_age'
+                        WHERE state = 'held' AND target_key NOT LIKE '%:%' AND target_key != ? AND created_at < ?
+                        """,
+                        (target_key, expire_cutoff),
+                    )
                 sent_row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS c FROM deliveries
-                    WHERE target_key = ? AND state = 'sent' AND reason = 'ok' AND sent_at >= ?
+                    WHERE {target_where} AND state = 'sent' AND reason = 'ok' AND sent_at >= ?
                     """,
-                    (target_key, local_day_start_ts),
+                    (*target_params, local_day_start_ts),
                 ).fetchone()
                 sent_today = int(sent_row["c"]) if sent_row else 0
 
@@ -559,8 +636,8 @@ class ProactiveStore:
 
                 if hold_reason is not None:
                     expired_row = conn.execute(
-                        "SELECT COUNT(*) AS c FROM deliveries WHERE target_key = ? AND state = 'held' AND created_at < ?",
-                        (target_key, expire_cutoff),
+                        f"SELECT COUNT(*) AS c FROM deliveries WHERE {target_where} AND state = 'held' AND created_at < ?",
+                        (*target_params, expire_cutoff),
                     ).fetchone()
                     expired_count = int(expired_row["c"]) if expired_row else 0
                     if commit_changes:
@@ -584,44 +661,58 @@ class ProactiveStore:
                     )
 
                 expired_count = 0
-                if commit_changes:
-                    exp_cur = conn.execute(
-                        """
-                        UPDATE deliveries
-                        SET state = 'expired', reason = 'max_hold_age'
-                        WHERE target_key = ? AND state = 'held' AND created_at < ?
-                        """,
-                        (target_key, expire_cutoff),
-                    )
-                    expired_count = int(exp_cur.rowcount)
+                if not allow_digest_flush:
+                    # A08: Unverified/dynamic targets (no confirmed recipient identity) MUST NEVER
+                    # auto-flush previously held content snippets to a potentially changed destination.
+                    if commit_changes:
+                        conn.execute(
+                            f"""
+                            UPDATE deliveries
+                            SET state = 'expired', reason = 'unverified_recipient'
+                            WHERE {target_where} AND state = 'held'
+                            """,
+                            target_params,
+                        )
+                    held_items: tuple[HeldItem, ...] = ()
                 else:
-                    row = conn.execute(
-                        "SELECT COUNT(*) AS c FROM deliveries WHERE target_key = ? AND state = 'held' AND created_at < ?",
-                        (target_key, expire_cutoff),
-                    ).fetchone()
-                    expired_count = int(row["c"]) if row else 0
+                    if commit_changes:
+                        exp_cur = conn.execute(
+                            f"""
+                            UPDATE deliveries
+                            SET state = 'expired', reason = 'max_hold_age'
+                            WHERE {target_where} AND state = 'held' AND created_at < ?
+                            """,
+                            (*target_params, expire_cutoff),
+                        )
+                        expired_count = int(exp_cur.rowcount)
+                    else:
+                        row = conn.execute(
+                            f"SELECT COUNT(*) AS c FROM deliveries WHERE {target_where} AND state = 'held' AND created_at < ?",
+                            (*target_params, expire_cutoff),
+                        ).fetchone()
+                        expired_count = int(row["c"]) if row else 0
 
-                held_rows = conn.execute(
-                    """
-                    SELECT id, job_id, job_name, reason, body, created_at
-                    FROM deliveries
-                    WHERE target_key = ? AND state = 'held' AND created_at >= ?
-                    ORDER BY created_at ASC
-                    LIMIT ?
-                    """,
-                    (target_key, expire_cutoff, max(1, max_digest_items)),
-                ).fetchall()
-                held_items = tuple(
-                    HeldItem(
-                        id=int(r["id"]),
-                        job_id=str(r["job_id"]),
-                        job_name=str(r["job_name"]),
-                        reason=str(r["reason"]),
-                        body=str(r["body"]),
-                        created_at=int(r["created_at"]),
+                    held_rows = conn.execute(
+                        f"""
+                        SELECT id, job_id, job_name, reason, body, created_at
+                        FROM deliveries
+                        WHERE {target_where} AND state = 'held' AND created_at >= ?
+                        ORDER BY created_at ASC
+                        LIMIT ?
+                        """,
+                        (*target_params, expire_cutoff, max(1, max_digest_items)),
+                    ).fetchall()
+                    held_items = tuple(
+                        HeldItem(
+                            id=int(r["id"]),
+                            job_id=str(r["job_id"]),
+                            job_name=str(r["job_name"]),
+                            reason=str(r["reason"]),
+                            body=str(r["body"]),
+                            created_at=int(r["created_at"]),
+                        )
+                        for r in held_rows
                     )
-                    for r in held_rows
-                )
 
                 if commit_changes:
                     conn.execute(
@@ -873,6 +964,8 @@ class ProactiveStore:
         reason: str,
         suggested_action: str,
         priority: str = "normal",
+        sensitive: bool = False,
+        external_id: str = "",
         now_ts: Optional[int] = None,
     ) -> Optional[int]:
         """Insert a new open proposal if *fingerprint* has not been seen before.
@@ -887,6 +980,8 @@ class ProactiveStore:
         fp = str(fingerprint or "").strip()[:64]
         if not fp:
             return None
+        sens_int = 1 if sensitive else 0
+        ext_id = str(external_id or "").strip()[:160]
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
@@ -899,11 +994,13 @@ class ProactiveStore:
                     if str(existing["state"] or "") == "resolved":
                         # A previously resolved condition (e.g. recovered cron job or resolved
                         # source_health alert) has genuinely recurred -> reopen cleanly.
+                        pid = int(existing["id"])
                         conn.execute(
                             """
                             UPDATE proposals
                             SET source = ?, title = ?, reason = ?, suggested_action = ?,
-                                state = 'open', priority = ?, created_at = ?, updated_at = ?,
+                                state = 'open', priority = ?, sensitive = ?, external_id = ?,
+                                created_at = ?, updated_at = ?,
                                 notified_at = NULL, desktop_shown_at = NULL, snooze_until = NULL
                             WHERE id = ?
                             """,
@@ -913,20 +1010,43 @@ class ProactiveStore:
                                 reason[:280],
                                 suggested_action[:280],
                                 prio,
+                                sens_int,
+                                ext_id,
                                 now,
                                 now,
-                                int(existing["id"]),
+                                pid,
                             ),
                         )
+                        conn.execute("DELETE FROM proposal_members WHERE proposal_id = ?", (pid,))
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO proposal_members
+                                (proposal_id, fingerprint, source, title, reason, suggested_action, priority, sensitive, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (pid, fp, source[:64], title[:180], reason[:280], suggested_action[:280], prio, sens_int, now),
+                        )
                         conn.execute("COMMIT")
-                        return int(existing["id"])
+                        return pid
+                    conn.execute("ROLLBACK")
+                    return None
+                # Also guard against re-inserting a fingerprint currently grouped inside an open proposal.
+                existing_member = conn.execute(
+                    """
+                    SELECT pm.proposal_id FROM proposal_members pm
+                    JOIN proposals p ON p.id = pm.proposal_id
+                    WHERE pm.fingerprint = ? AND p.state = 'open'
+                    """,
+                    (fp,),
+                ).fetchone()
+                if existing_member is not None:
                     conn.execute("ROLLBACK")
                     return None
                 cur = conn.execute(
                     """
                     INSERT INTO proposals
-                        (fingerprint, source, title, reason, suggested_action, state, created_at, updated_at, priority)
-                    VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                        (fingerprint, source, title, reason, suggested_action, state, created_at, updated_at, priority, sensitive, external_id)
+                    VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
                     """,
                     (
                         fp,
@@ -937,31 +1057,44 @@ class ProactiveStore:
                         now,
                         now,
                         prio,
+                        sens_int,
+                        ext_id,
                     ),
                 )
+                pid = int(cur.lastrowid)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO proposal_members
+                        (proposal_id, fingerprint, source, title, reason, suggested_action, priority, sensitive, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, fp, source[:64], title[:180], reason[:280], suggested_action[:280], prio, sens_int, now),
+                )
                 conn.execute("COMMIT")
-                return int(cur.lastrowid)
+                return pid
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
 
-    def has_similar_proposal(
+    def find_similar_proposal(
         self,
         *,
         title: str,
         reason: str,
         source: str = "",
+        external_id: str = "",
         similarity_threshold: float = 0.72,
-    ) -> bool:
-        """Return True if an currently open proposal is semantically a near-duplicate.
+    ) -> Optional[dict[str, Any]]:
+        """Return the matching open proposal row if semantically a near-duplicate, else ``None``.
 
-        Only compares against ``state = 'open'`` proposals (declined topics live in TTL-bounded
-        ``find_matching_decline``, and accepted/dismissed alerts must not silence future incidents).
-        Cross-source dedup is scoped to Mail <-> Calendar so distinct sources and peer profiles
-        never suppress one another.
+        Only compares against ``state = 'open'`` proposals. Preserves distinct mail accounts
+        (different leading ``[account]`` tags) and distinct non-empty ``external_id`` values
+        on same-source ``mail`` items while keeping cross-source ``mail`` <-> ``calendar`` dedup.
         """
+        cand_tag = _extract_bracket_tag(title)
         cand_prefix, cand_core = _split_proposal_prefix(title)
         src_norm = (source or "").strip().lower()
+        ext_norm = str(external_id or "").strip()
         comms_sources = {"mail", "calendar", "mail_calendar"}
         template_sources = {
             "mail", "calendar", "mail_calendar", "source_health",
@@ -975,7 +1108,8 @@ class ProactiveStore:
             conn = self._connect()
             rows = conn.execute(
                 """
-                SELECT source, title, reason FROM proposals
+                SELECT id, fingerprint, source, title, reason, priority, sensitive, external_id
+                FROM proposals
                 WHERE state = 'open'
                 ORDER BY created_at DESC LIMIT 200
                 """
@@ -985,9 +1119,18 @@ class ProactiveStore:
             if src_norm and row_src and row_src != src_norm:
                 if not (src_norm in comms_sources and row_src in comms_sources):
                     continue
-            ex_prefix, ex_core = _split_proposal_prefix(str(row["title"] or ""))
+            ex_title = str(row["title"] or "")
+            ex_tag = _extract_bracket_tag(ex_title)
+            ex_prefix, ex_core = _split_proposal_prefix(ex_title)
             if not cand_core or not ex_core:
                 continue
+            # Preserve distinct accounts / UIDs on same-source mail items (H08).
+            if src_norm == "mail" and row_src == "mail":
+                if cand_tag and ex_tag and cand_tag != ex_tag:
+                    continue
+                row_ext = str(row["external_id"] or "").strip()
+                if ext_norm and row_ext and ext_norm != row_ext:
+                    continue
             # Distinct health/task check types on the same job/task (e.g. "Ungated agent watcher"
             # vs "Broadcast delivery" for "Slack Poller") are separate actionable findings.
             if src_norm in multi_check_sources and cand_prefix and ex_prefix and cand_prefix != ex_prefix:
@@ -997,14 +1140,154 @@ class ProactiveStore:
                 if date_markers_conflict(cand_dates, ex_dates):
                     continue
             if text_similarity(cand_core, ex_core) >= similarity_threshold:
-                return True
+                return dict(row)
             if token_overlap_score(cand_core, ex_core) >= 0.80:
-                return True
+                return dict(row)
             if not is_template_src and row_src not in template_sources and not row_src.startswith("peer:"):
                 existing = f"{ex_core} {row['reason']}".strip()
                 if token_overlap_score(cand_text, existing) >= 0.75:
-                    return True
-        return False
+                    return dict(row)
+        return None
+
+    def has_similar_proposal(
+        self,
+        *,
+        title: str,
+        reason: str,
+        source: str = "",
+        external_id: str = "",
+        similarity_threshold: float = 0.72,
+    ) -> bool:
+        """Return True if a currently open proposal is semantically a near-duplicate."""
+        return (
+            self.find_similar_proposal(
+                title=title,
+                reason=reason,
+                source=source,
+                external_id=external_id,
+                similarity_threshold=similarity_threshold,
+            )
+            is not None
+        )
+
+    def attach_proposal_member_status(
+        self,
+        proposal_id: int,
+        *,
+        fingerprint: str,
+        source: str,
+        title: str,
+        reason: str,
+        suggested_action: str,
+        priority: str = "normal",
+        sensitive: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> str:
+        """Attach *fingerprint* to an open proposal and return explicit outcome status (A03).
+
+        Returns one of ``'attached'``, ``'already_member'``, or ``'target_closed'``.
+        """
+        fp = str(fingerprint or "").strip()[:64]
+        if not fp:
+            return "target_closed"
+        prio = (priority or "normal").strip().lower()
+        if prio not in {"high", "normal", "low"}:
+            prio = "normal"
+        sens_int = 1 if sensitive else 0
+        now = int(time.time() if now_ts is None else now_ts)
+        rank = {"high": 0, "normal": 1, "low": 2}
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                prop = conn.execute(
+                    "SELECT id, fingerprint, source, title, reason, suggested_action, priority, sensitive, created_at "
+                    "FROM proposals WHERE id = ? AND state = 'open'",
+                    (int(proposal_id),),
+                ).fetchone()
+                if prop is None:
+                    conn.execute("ROLLBACK")
+                    return "target_closed"
+                # Ensure primary proposal itself is represented in proposal_members (legacy DB upgrade).
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO proposal_members
+                        (proposal_id, fingerprint, source, title, reason, suggested_action, priority, sensitive, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(prop["id"]),
+                        str(prop["fingerprint"]),
+                        str(prop["source"]),
+                        str(prop["title"]),
+                        str(prop["reason"]),
+                        str(prop["suggested_action"]),
+                        str(prop["priority"] or "normal"),
+                        int(prop["sensitive"] or 0),
+                        int(prop["created_at"]),
+                    ),
+                )
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO proposal_members
+                        (proposal_id, fingerprint, source, title, reason, suggested_action, priority, sensitive, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(prop["id"]),
+                        fp,
+                        source[:64],
+                        title[:180],
+                        reason[:280],
+                        suggested_action[:280],
+                        prio,
+                        sens_int,
+                        now,
+                    ),
+                )
+                # Escalate priority/sensitivity if the newly grouped member is stricter.
+                cur_prio = str(prop["priority"] or "normal").lower()
+                new_prio = prio if rank.get(prio, 1) < rank.get(cur_prio, 1) else cur_prio
+                new_sens = 1 if (int(prop["sensitive"] or 0) or sens_int) else 0
+                if new_prio != cur_prio or new_sens != int(prop["sensitive"] or 0):
+                    conn.execute(
+                        "UPDATE proposals SET priority = ?, sensitive = ?, updated_at = ? WHERE id = ?",
+                        (new_prio, new_sens, now, int(prop["id"])),
+                    )
+                conn.execute("COMMIT")
+                return "attached" if int(cur.rowcount) > 0 else "already_member"
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def attach_proposal_member(
+        self,
+        proposal_id: int,
+        *,
+        fingerprint: str,
+        source: str,
+        title: str,
+        reason: str,
+        suggested_action: str,
+        priority: str = "normal",
+        sensitive: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> bool:
+        """Attach *fingerprint* as a grouped member of an open proposal so partial resolve preserves it."""
+        return (
+            self.attach_proposal_member_status(
+                proposal_id,
+                fingerprint=fingerprint,
+                source=source,
+                title=title,
+                reason=reason,
+                suggested_action=suggested_action,
+                priority=priority,
+                sensitive=sensitive,
+                now_ts=now_ts,
+            )
+            == "attached"
+        )
 
     def clear_open_proposals(self) -> int:
         """Delete all currently open proposals (preserves declined/dismissed history)."""
@@ -1012,6 +1295,9 @@ class ProactiveStore:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute(
+                    "DELETE FROM proposal_members WHERE proposal_id IN (SELECT id FROM proposals WHERE state = 'open')"
+                )
                 cur = conn.execute("DELETE FROM proposals WHERE state = 'open'")
                 conn.execute("COMMIT")
                 return int(cur.rowcount)
@@ -1024,21 +1310,37 @@ class ProactiveStore:
         limit: int = 5,
         *,
         now_ts: Optional[int] = None,
+        max_age_days: int = 0,
     ) -> list[dict[str, Any]]:
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             conn = self._connect()
-            rows = conn.execute(
-                """
-                SELECT * FROM proposals
-                WHERE state = 'open'
-                  AND desktop_shown_at IS NULL
-                  AND (snooze_until IS NULL OR snooze_until <= ?)
-                ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
-                LIMIT ?
-                """,
-                (now, max(1, min(limit, 25))),
-            ).fetchall()
+            if int(max_age_days) > 0:
+                cutoff = now - int(max_age_days) * 86400
+                rows = conn.execute(
+                    """
+                    SELECT * FROM proposals
+                    WHERE state = 'open'
+                      AND desktop_shown_at IS NULL
+                      AND (snooze_until IS NULL OR snooze_until <= ?)
+                      AND COALESCE(snooze_until, created_at) >= ?
+                    ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
+                    LIMIT ?
+                    """,
+                    (now, cutoff, max(1, min(limit, 25))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM proposals
+                    WHERE state = 'open'
+                      AND desktop_shown_at IS NULL
+                      AND (snooze_until IS NULL OR snooze_until <= ?)
+                    ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
+                    LIMIT ?
+                    """,
+                    (now, max(1, min(limit, 25))),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def mark_proposals_desktop_shown(self, proposal_ids: list[int], *, now_ts: Optional[int] = None) -> None:
@@ -1064,21 +1366,37 @@ class ProactiveStore:
         limit: int = 5,
         *,
         now_ts: Optional[int] = None,
+        max_age_days: int = 0,
     ) -> list[dict[str, Any]]:
         now = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             conn = self._connect()
-            rows = conn.execute(
-                """
-                SELECT * FROM proposals
-                WHERE state = 'open'
-                  AND notified_at IS NULL
-                  AND (snooze_until IS NULL OR snooze_until <= ?)
-                ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
-                LIMIT ?
-                """,
-                (now, max(1, min(limit, 25))),
-            ).fetchall()
+            if int(max_age_days) > 0:
+                cutoff = now - int(max_age_days) * 86400
+                rows = conn.execute(
+                    """
+                    SELECT * FROM proposals
+                    WHERE state = 'open'
+                      AND notified_at IS NULL
+                      AND (snooze_until IS NULL OR snooze_until <= ?)
+                      AND COALESCE(snooze_until, created_at) >= ?
+                    ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
+                    LIMIT ?
+                    """,
+                    (now, cutoff, max(1, min(limit, 25))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM proposals
+                    WHERE state = 'open'
+                      AND notified_at IS NULL
+                      AND (snooze_until IS NULL OR snooze_until <= ?)
+                    ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at DESC
+                    LIMIT ?
+                    """,
+                    (now, max(1, min(limit, 25))),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def count_radar_pushes_since(self, since_ts: int) -> int:
@@ -1286,6 +1604,8 @@ class ProactiveStore:
                     "UPDATE proposals SET state = ?, snooze_until = NULL, updated_at = ? WHERE id = ?",
                     (new_state, now, proposal_id),
                 )
+                if new_state != "open":
+                    conn.execute("DELETE FROM proposal_members WHERE proposal_id = ?", (proposal_id,))
                 conn.execute("COMMIT")
                 updated = dict(row)
                 updated["state"] = new_state
@@ -1338,26 +1658,126 @@ class ProactiveStore:
         *,
         now_ts: Optional[int] = None,
     ) -> int:
-        """Auto-resolve open proposals whose source item was read/completed/expired."""
+        """Auto-resolve open proposals whose source item was read/completed/expired.
+
+        For grouped proposals with multiple active ``proposal_members``, resolving one
+        fingerprint removes only that member and promotes a remaining member so other
+        distinct emails stay visibly open until they are also resolved (H08).
+        """
         unique = sorted({str(fp).strip()[:64] for fp in fingerprints if str(fp or "").strip()})
         if not unique:
             return 0
         now = int(time.time() if now_ts is None else now_ts)
+        unique_set = set(unique)
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 placeholders = ",".join("?" for _ in unique)
-                cur = conn.execute(
+                direct_rows = conn.execute(
+                    f"SELECT id, fingerprint FROM proposals WHERE state = 'open' AND fingerprint IN ({placeholders})",
+                    unique,
+                ).fetchall()
+                member_rows = conn.execute(
                     f"""
-                    UPDATE proposals
-                    SET state = 'resolved', snooze_until = NULL, updated_at = ?
-                    WHERE state = 'open' AND fingerprint IN ({placeholders})
+                    SELECT DISTINCT pm.proposal_id AS id
+                    FROM proposal_members pm
+                    JOIN proposals p ON p.id = pm.proposal_id
+                    WHERE p.state = 'open' AND pm.fingerprint IN ({placeholders})
                     """,
-                    [now, *unique],
+                    unique,
+                ).fetchall()
+                affected_ids = sorted(
+                    {int(r["id"]) for r in direct_rows} | {int(r["id"]) for r in member_rows}
                 )
+                if not affected_ids:
+                    conn.execute("ROLLBACK")
+                    return 0
+
+                resolved_count = 0
+                for pid in affected_ids:
+                    prop = conn.execute(
+                        "SELECT id, fingerprint FROM proposals WHERE id = ? AND state = 'open'",
+                        (pid,),
+                    ).fetchone()
+                    if prop is None:
+                        continue
+                    conn.execute(
+                        f"DELETE FROM proposal_members WHERE proposal_id = ? AND fingerprint IN ({placeholders})",
+                        [pid, *unique],
+                    )
+                    remaining = conn.execute(
+                        """
+                        SELECT fingerprint, source, title, reason, suggested_action, priority, sensitive
+                        FROM proposal_members
+                        WHERE proposal_id = ?
+                        ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at ASC
+                        """,
+                        (pid,),
+                    ).fetchall()
+                    if remaining:
+                        # Keep proposal open and promote remaining active member if primary resolved.
+                        if str(prop["fingerprint"]) in unique_set:
+                            nxt = remaining[0]
+                            # Avoid UNIQUE collision if another closed row already owns nxt["fingerprint"].
+                            collision = conn.execute(
+                                "SELECT id FROM proposals WHERE fingerprint = ? AND id != ?",
+                                (str(nxt["fingerprint"]), pid),
+                            ).fetchone()
+                            if collision is None:
+                                conn.execute(
+                                    """
+                                    UPDATE proposals
+                                    SET fingerprint = ?, source = ?, title = ?, reason = ?,
+                                        suggested_action = ?, priority = ?, sensitive = ?, updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (
+                                        str(nxt["fingerprint"]),
+                                        str(nxt["source"]),
+                                        str(nxt["title"]),
+                                        str(nxt["reason"]),
+                                        str(nxt["suggested_action"]),
+                                        str(nxt["priority"] or "normal"),
+                                        int(nxt["sensitive"] or 0),
+                                        now,
+                                        pid,
+                                    ),
+                                )
+                            else:
+                                conn.execute(
+                                    """
+                                    UPDATE proposals
+                                    SET source = ?, title = ?, reason = ?,
+                                        suggested_action = ?, priority = ?, sensitive = ?, updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (
+                                        str(nxt["source"]),
+                                        str(nxt["title"]),
+                                        str(nxt["reason"]),
+                                        str(nxt["suggested_action"]),
+                                        str(nxt["priority"] or "normal"),
+                                        int(nxt["sensitive"] or 0),
+                                        now,
+                                        pid,
+                                    ),
+                                )
+                    else:
+                        if str(prop["fingerprint"]) in unique_set or conn.execute(
+                            "SELECT 1 FROM proposal_members WHERE proposal_id = ? LIMIT 1", (pid,)
+                        ).fetchone() is None:
+                            cur = conn.execute(
+                                """
+                                UPDATE proposals
+                                SET state = 'resolved', snooze_until = NULL, updated_at = ?
+                                WHERE id = ? AND state = 'open'
+                                """,
+                                (now, pid),
+                            )
+                            resolved_count += int(cur.rowcount)
                 conn.execute("COMMIT")
-                return int(cur.rowcount)
+                return resolved_count
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1400,6 +1820,10 @@ class ProactiveStore:
                     """,
                     [now, *stale_ids],
                 )
+                conn.execute(
+                    f"DELETE FROM proposal_members WHERE proposal_id IN ({placeholders})",
+                    stale_ids,
+                )
                 conn.execute("COMMIT")
                 return int(cur.rowcount)
             except Exception:
@@ -1430,6 +1854,9 @@ class ProactiveStore:
                       AND (snooze_until IS NULL OR snooze_until <= ?)
                     """,
                     (now, cutoff, now),
+                )
+                conn.execute(
+                    "DELETE FROM proposal_members WHERE proposal_id IN (SELECT id FROM proposals WHERE state != 'open')"
                 )
                 conn.execute("COMMIT")
                 return int(cur.rowcount)
@@ -1569,6 +1996,15 @@ def _extract_datetime_markers(text: str) -> frozenset[str]:
     """Extract normalized date/time tokens from a title so distinct dated events stay separate."""
     markers, _years = extract_canonical_date_markers(text)
     return markers
+
+
+def _extract_bracket_tag(title: str) -> str:
+    """Return normalized leading ``[tag]`` (e.g. account/profile prefix), or ``""``."""
+    text = (title or "").strip()
+    if text.startswith("[") and "]" in text[:32]:
+        tag = text[1:text.index("]")].strip().lower()
+        return tag
+    return ""
 
 
 def _split_proposal_prefix(title: str) -> tuple[str, str]:

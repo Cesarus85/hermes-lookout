@@ -28,7 +28,7 @@ from .tools import (
     build_lookout_inbox_handler,
 )
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 
 def _start_deferred_push_flusher(
@@ -45,6 +45,8 @@ def _start_deferred_push_flusher(
     """
     def _loop() -> None:
         while not stop_event.wait(max(30.0, float(interval_seconds))):
+            if stop_event.is_set() or radar.is_stopped:
+                return
             try:
                 if reg_ctx is not None:
                     reg_ctx.copy().run(radar.flush_pending_pushes)
@@ -125,13 +127,6 @@ def register(ctx: Any) -> None:
 
     def _delegated_child() -> bool:
         try:
-            from hermes_cli.plugin_session import in_delegated_child
-
-            if in_delegated_child():
-                return True
-        except Exception:
-            pass
-        try:
             checker = getattr(ctx, "in_delegated_child", None)
             if callable(checker):
                 return bool(checker())
@@ -194,7 +189,36 @@ def register(ctx: Any) -> None:
         guard.clear_runtime_state()
         radar.clear_runtime_state()
 
+    stop_event = threading.Event()
+    flusher_holder: list[threading.Thread] = []
     tg_bridge_holder: list[TelegramButtonBridge] = []
+    shutdown_lock = threading.Lock()
+    runtime_shut_down = [False]
+
+    def _shutdown_runtime(*, seal_store: bool) -> None:
+        """Shared idempotent shutdown used by both ctx.on_unload and run_teardown(purge=True) (R15)."""
+        with shutdown_lock:
+            already = runtime_shut_down[0]
+            runtime_shut_down[0] = True
+        stop_event.set()
+        radar.shutdown()
+        if tg_bridge_holder:
+            try:
+                tg_bridge_holder[0].detach()
+            except Exception:
+                pass
+        radar.set_telegram_senders(card_sender=None, test_card_sender=None)
+        if flusher_holder:
+            ft = flusher_holder[0]
+            if ft.is_alive() and ft is not threading.current_thread():
+                try:
+                    ft.join(timeout=2.0)
+                except Exception:
+                    pass
+        if not already:
+            _clear_all_runtime()
+        if seal_store:
+            store.shutdown()
 
     controller = ProactiveController(
         store=store,
@@ -202,6 +226,7 @@ def register(ctx: Any) -> None:
         set_mode=_set_mode,
         profile_name_provider=_profile_name,
         on_clear_runtime=_clear_all_runtime,
+        on_shutdown_runtime=lambda: _shutdown_runtime(seal_store=False),
         radar=radar,
         set_radar_enabled=_set_radar_enabled,
         set_notify_enabled=_set_notify_enabled,
@@ -337,8 +362,6 @@ def register(ctx: Any) -> None:
             pass
 
     # 5. Opt-in read-only background radar via Hermes's native idle-task scheduler (zero cron/jobs.json mutation)
-    stop_event = threading.Event()
-    flusher_thread: Optional[threading.Thread] = None
     if hasattr(ctx, "register_idle_task"):
         init_cfg = _get_config().background_radar
         ctx.register_idle_task(
@@ -348,11 +371,13 @@ def register(ctx: Any) -> None:
             min_idle_hours=max(0.25, float(init_cfg.min_idle_hours)),
             first_run="defer",
         )
-        flusher_thread = _start_deferred_push_flusher(
-            radar,
-            stop_event,
-            interval_seconds=300.0,
-            reg_ctx=reg_ctx,
+        flusher_holder.append(
+            _start_deferred_push_flusher(
+                radar,
+                stop_event,
+                interval_seconds=300.0,
+                reg_ctx=reg_ctx,
+            )
         )
 
     # 5b. Subscribe to companion plugin findings & auto-resolve events.
@@ -367,36 +392,80 @@ def register(ctx: Any) -> None:
                     return arg
             return None
 
+        def _emit_ack(ack_payload: dict[str, Any]) -> None:
+            if stop_event.is_set() or not hasattr(ctx, "emit"):
+                return
+            try:
+                ctx.emit("ack", ack_payload)
+            except Exception:
+                pass
+
         def _on_external_finding(*args: Any, **kwargs: Any) -> None:
+            if stop_event.is_set() or radar.is_stopped:
+                return
             payload = _extract_payload(args, kwargs, ("title", "fingerprint"))
             if isinstance(payload, dict):
+                delivery_id = str(payload.get("delivery_id") or "").strip()
                 try:
-                    radar.ingest_external_finding(payload, allow_push=True)
+                    prop_id, status = radar.ingest_external_finding_detailed(payload, allow_push=True)
+                    fp = str(payload.get("fingerprint") or "").strip()
+                    if fp:
+                        ack_msg: dict[str, Any] = {
+                            "kind": "finding",
+                            "fingerprint": fp,
+                            "status": status,
+                            "proposal_id": prop_id,
+                        }
+                        if delivery_id:
+                            ack_msg["delivery_id"] = delivery_id
+                        _emit_ack(ack_msg)
                 except Exception:
-                    pass
+                    fp = str(payload.get("fingerprint") or "").strip()
+                    if fp:
+                        ack_err: dict[str, Any] = {"kind": "finding", "fingerprint": fp, "status": "error"}
+                        if delivery_id:
+                            ack_err["delivery_id"] = delivery_id
+                        _emit_ack(ack_err)
 
         def _on_external_resolve(*args: Any, **kwargs: Any) -> None:
+            if stop_event.is_set() or radar.is_stopped:
+                return
             payload = _extract_payload(args, kwargs, ("fingerprints", "fingerprint"))
             if isinstance(payload, dict):
+                delivery_id = str(payload.get("delivery_id") or "").strip()
                 try:
-                    radar.resolve_external_findings(payload)
+                    count, status = radar.resolve_external_findings_detailed(payload)
+                    fps = list(payload.get("fingerprints") or ())
+                    single = str(payload.get("fingerprint") or "").strip()
+                    if single and single not in fps:
+                        fps.append(single)
+                    if fps:
+                        ack_msg_r: dict[str, Any] = {
+                            "kind": "resolve",
+                            "fingerprints": [str(f) for f in fps if str(f or "").strip()],
+                            "status": status,
+                            "count": count,
+                        }
+                        if delivery_id:
+                            ack_msg_r["delivery_id"] = delivery_id
+                        _emit_ack(ack_msg_r)
                 except Exception:
-                    pass
+                    fps = list(payload.get("fingerprints") or ())
+                    if fps:
+                        ack_err_r: dict[str, Any] = {
+                            "kind": "resolve",
+                            "fingerprints": [str(f) for f in fps if str(f or "").strip()],
+                            "status": "error",
+                        }
+                        if delivery_id:
+                            ack_err_r["delivery_id"] = delivery_id
+                        _emit_ack(ack_err_r)
 
         ctx.subscribe("hermes-lookout-comms:finding", _on_external_finding)
         ctx.subscribe("hermes-lookout-comms:resolve", _on_external_resolve)
 
     # 6. Clean teardown hook on plugin unload/disable
     def _cleanup() -> None:
-        stop_event.set()
-        if flusher_thread is not None and flusher_thread.is_alive():
-            try:
-                flusher_thread.join(timeout=2.0)
-            except Exception:
-                pass
-        tg_bridge.detach()
-        radar.set_telegram_senders(card_sender=None, test_card_sender=None)
-        _clear_all_runtime()
-        store.close()
+        _shutdown_runtime(seal_store=True)
 
     ctx.on_unload(_cleanup)

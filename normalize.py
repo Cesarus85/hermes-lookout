@@ -612,3 +612,91 @@ def is_oneshot_job_record(job: Mapping[str, Any]) -> bool:
     elif repeat == 1 or str(repeat or "").strip().lower() == "once":
         return True
     return False
+
+
+# Defense-in-depth sensitive-content guard for automatic LLM context injection (H02/H03/M01).
+# Protects banking/IBAN/credential/OTP-code/medical/diagnosis content even on legacy DB rows
+# that predate the explicit ``sensitive`` flag.
+_SENSITIVE_CONTENT_RE = re.compile(
+    r"(?:\b(?:kontoauszug|finanzübersicht|kreditkarte|depotauszug|wertpapierabrechnung|"
+    r"steuer-?id|steuerbescheid|gehaltsabrechnung|lohnabrechnung|pin-?brief|puk|tan-?brief|"
+    r"bank\s+statement|credit\s+card|tax\s+return|payslip|pay\s+stub|iban|"
+    r"passwort\s+zurücksetzen|password\s+reset|reset\s+(?:your\s+)?password|"
+    r"recovery\s+key|wiederherstellungsschlüssel|api[\s_-]?key|access\s+token|"
+    r"secret\s+key|private\s+key|seed\s+phrase|backup\s+codes?|"
+    r"laborergebnis(?:se[n]?)?|laborbefund(?:e[n]?)?|arztbefund(?:e[n]?)?|"
+    r"blutwerte[n]?|befundbericht(?:e[n]?)?|laborbericht(?:e[n]?)?|"
+    r"diagnos(?:e[n]?|is|es)|krankschreibung|arbeitsunfähigkeit|"
+    r"pathologie|biopsie|radiologie|mrt-?befund|ct-?befund|"
+    r"lab\s+results?|test\s+results?|blood\s+test\s+results?|pathology\s+report|"
+    r"medical\s+(?:record|diagnosis|results?)|clinical\s+results?|patient\s+portal|"
+    r"prescription\s+ready|rezept\s+bereit)\b"
+    r"|\b(?:login|log[\s-]?in|sign[\s-]?in|anmelde|zugangs|sicherheits|banking|card|karten|konto|einmal)[\s_-]?pin\b"
+    r"|\bpin[\s_-]?(?:code|brief|nummer)\b"
+    r"|\b(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|passcode|pin)\b[\s:=\-\u2013\u2014#]{0,8}\b\d{4,8}\b"
+    r"|\b(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*(?:code|passcode|pin|token)\b[^\n]{0,24}\b\d{4,8}\b"
+    r"|\b(?:your|ihr|dein)\s+(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*)?(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|code|pin|passcode)\s*(?:is|ist|lautet|:)\s*\d{4,8}\b"
+    r"|\b\d{4,8}\b\s+(?:is\s+(?:your|the)|ist\s+(?:ihr|dein|der))\s+(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*)?(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|code|pin|passcode)\b"
+    r"|\b\d{4,8}\b[\s:\-\u2013\u2014]+(?:(?:your|ihr|dein)\s+)?(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*(?:code|passcode|pin|token)|(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|passcode))\b"
+    r"|\b(?:code|pin|passcode)\s+(?:zur|zum|für|for|to)\s+(?:bestätigung|anmeldung|anmelden|verifizierung|freischaltung|login|log[\s-]?in|sign[\s-]?in|verification|authentication|2fa|mfa)\b[^\n]{0,20}\b\d{4,8}\b"
+    r"|\bDE\d{2}(?:[\s-]?\d{4}){3,4}(?:[\s-]?\d{2})?\b"
+    r"|\b(?:AT|CH|FR|NL|ES|IT|BE|LU)\d{2}(?:[\s-]?\d{4}){3,5}(?:[\s-]?\d{1,4})?\b"
+    r"|\b(?:\d{4}[-\s]){3}\d{4}\b)",
+    re.IGNORECASE,
+)
+
+# Generic redaction placeholder strings emitted for sensitive findings (R04).
+# Must NEVER participate in semantic decline matching across independent sensitive items.
+_REDACTED_PLACEHOLDER_RE = re.compile(
+    r"(?:sensitive\s+email\b|view\s+locally\s+in\s+/comms\s+inbox|withheld\s+from\s+automatic"
+    r"|sensitive\s+\w+\s+finding\b|details\s+kept\s+local|\[sensitive\b"
+    r"|exact\s+match\s+only)",
+    re.IGNORECASE,
+)
+
+
+def is_redacted_placeholder_text(text: str) -> bool:
+    """Return True when *text* is a generic sensitive-content redaction placeholder (R04)."""
+    if not text:
+        return False
+    return bool(_REDACTED_PLACEHOLDER_RE.search(str(text)))
+
+
+def is_sensitive_text(text: str) -> bool:
+    """Return True if *text* contains sensitive banking, medical, credential, or inline code content."""
+    if not text:
+        return False
+    return bool(_SENSITIVE_CONTENT_RE.search(str(text)))
+
+
+def is_sensitive_proposal(proposal: Mapping[str, Any]) -> bool:
+    """Return True if *proposal* is marked sensitive or matches sensitive header/body patterns."""
+    if bool(proposal.get("sensitive")):
+        return True
+    combined = " ".join(
+        str(proposal.get(k) or "")
+        for k in ("title", "reason", "suggested_action")
+    )
+    return is_sensitive_text(combined)
+
+
+def redact_proposal_for_llm(proposal: Mapping[str, Any]) -> tuple[str, str, str, bool]:
+    """Return ``(title, reason, suggested_action, was_redacted)`` safe for LLM context injection.
+
+    Non-sensitive proposals are returned unchanged. Sensitive proposals never leak raw
+    subjects, senders, account numbers, medical terms, or verification codes into model prompts.
+    """
+    if not is_sensitive_proposal(proposal):
+        return (
+            str(proposal.get("title") or ""),
+            str(proposal.get("reason") or ""),
+            str(proposal.get("suggested_action") or ""),
+            False,
+        )
+    src = str(proposal.get("source") or "mail").strip() or "mail"
+    return (
+        f"[Sensitive {src} finding — details kept local]",
+        "Contains sensitive content (banking/medical/credential/code); raw details withheld from model context. Inspect locally via /lookout inbox or your client.",
+        "Review locally via /lookout inbox or your mail client.",
+        True,
+    )

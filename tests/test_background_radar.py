@@ -178,7 +178,9 @@ class TestBackgroundRadar(unittest.TestCase):
             set_radar_enabled=lambda val: self.cfg_dict["background_radar"].__setitem__("enabled", val),
         )
         out = ctrl.handle_slash(f"inbox decline {target['id']}")
-        self.assertIn("permanently declined", out)
+        # L05: Decline confirmation reflects configurable decline_expire_days (default 30d), not permanent suppression.
+        self.assertIn("declined; similar topics suppressed for 30 day(s)", out)
+        self.assertNotIn("permanently", out.lower())
         self.assertEqual(len(self.store.list_declines()), 1)
 
     def test_length_invariant_decline_matching_catches_short_reproposal(self):

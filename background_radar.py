@@ -1,4 +1,4 @@
-"""Modul 2 (v0.3): Opt-in, code-enforced READ-ONLY background scanner with
+"""Module 2 (v0.3): Opt-in, code-enforced READ-ONLY background scanner with
 controlled proactive gateway delivery.
 
 Runs on Hermes's built-in plugin idle-task scheduler (``ctx.register_idle_task``)
@@ -25,7 +25,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from .config import DESKTOP_SURFACES, PASSIVE_SURFACES, ProactiveConfig
 from .conversation_guard import _is_trusted_reminder_mutation
@@ -33,13 +33,16 @@ from .normalize import (
     fingerprint_text,
     format_preview_snippet,
     is_oneshot_job_record,
+    is_sensitive_proposal,
+    is_sensitive_text,
     normalize_text,
     read_cron_jobs_snapshot,
+    redact_proposal_for_llm,
     strip_quoted_and_forwarded_text,
     text_similarity,
     token_overlap_score,
 )
-from .store import ProactiveStore, local_day_start_timestamp
+from .store import ProactiveStore, StoreClosedError, local_day_start_timestamp
 
 # Code-enforced read-only boundary for optional MCP sources.
 _MUTATING_MCP_VERB_RE = re.compile(
@@ -102,6 +105,7 @@ class CandidateProposal:
     suggested_action: str
     match_text: str
     priority: str = "normal"   # high | normal | low
+    sensitive: bool = False    # R05A: propagate sensitivity across peer & local scans
 
 
 def adaptive_cooldown_seconds(unanswered_pushes: int) -> int:
@@ -189,8 +193,18 @@ class BackgroundRadar:
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
         self._lock = threading.RLock()
         self._push_lock = threading.Lock()
+        self._stopped = threading.Event()
         self._last_desktop_session_id: str = ""
         self._last_desktop_seen_mono: float = 0.0
+
+    @property
+    def is_stopped(self) -> bool:
+        return self._stopped.is_set() or self._store.is_shutdown
+
+    def shutdown(self) -> None:
+        """Mark radar shut down so blocked workers outliving unload perform no late writes or pushes."""
+        self._stopped.set()
+        self.clear_runtime_state()
 
     def set_telegram_senders(
         self,
@@ -265,7 +279,13 @@ class BackgroundRadar:
             return None
 
         now_ts = int(self._now_provider().timestamp())
-        unshown = self._store.list_unshown_desktop_proposals(limit=rcfg.max_proposals_per_scan, now_ts=now_ts)
+        self.cleanup_expired_proposals(now_ts=now_ts)
+        effective_ttl = rcfg.proposal_expire_days if cfg.config_reliable else 0
+        unshown = self._store.list_unshown_desktop_proposals(
+            limit=rcfg.max_proposals_per_scan,
+            now_ts=now_ts,
+            max_age_days=effective_ttl,
+        )
         if not unshown:
             return None
 
@@ -405,9 +425,15 @@ class BackgroundRadar:
 
         waiting_open: list[dict[str, Any]] = []
         if not skip_waiting_proposals:
+            self.cleanup_expired_proposals(now_ts=now_ts)
+            effective_ttl = cfg.background_radar.proposal_expire_days if cfg.config_reliable else 0
             waiting_open = [
                 p
-                for p in self._store.list_unnotified_open_proposals(limit=5, now_ts=now_ts)
+                for p in self._store.list_unnotified_open_proposals(
+                    limit=5,
+                    now_ts=now_ts,
+                    max_age_days=effective_ttl,
+                )
                 if int(p.get("created_at") or 0) > prev_ts
             ]
 
@@ -463,10 +489,15 @@ class BackgroundRadar:
 
     def run_idle_tick(self, _run: Any = None) -> Optional[str]:
         """Entry point for ``ctx.register_idle_task``. Short, idempotent, fail-open."""
+        if self.is_stopped:
+            return None
         cfg = self._get_config()
         if cfg.is_off or not cfg.background_radar.enabled:
             return None
-        report = self.run_scan(force=False, allow_push=True)
+        try:
+            report = self.run_scan(force=False, allow_push=True)
+        except StoreClosedError:
+            return None
         if not report.created_ids and report.pushed_count == 0:
             return f"0 new proposals ({', '.join(report.scanned_sources) or 'no sources'})"
         pushed = f", pushed {report.pushed_count}" if report.pushed_count else ""
@@ -474,30 +505,39 @@ class BackgroundRadar:
 
     def cleanup_expired_proposals(self, *, now_ts: Optional[int] = None) -> int:
         """Expire stale open proposals past ``proposal_expire_days`` (0 tokens, preserves active snoozes)."""
+        if self.is_stopped:
+            return 0
         cfg = self._get_config()
-        if cfg.is_off:
+        if cfg.is_off or not cfg.config_reliable:
             return 0
         days = int(cfg.background_radar.proposal_expire_days)
         if days <= 0:
             return 0
         now = int(self._now_provider().timestamp()) if now_ts is None else int(now_ts)
-        return self._store.expire_stale_proposals(max_age_days=days, now_ts=now)
+        try:
+            return self._store.expire_stale_proposals(max_age_days=days, now_ts=now)
+        except StoreClosedError:
+            return 0
 
     def flush_pending_pushes(self) -> tuple[int, str]:
-        """Deliver open proposals deferred earlier (e.g. quiet hours / snooze) and expire stale items.
-
-        Zero LLM tokens when nothing is pending or quiet hours are still active.
-        """
+        """Expire stale items first, then deliver open proposals deferred earlier (0 tokens when idle)."""
+        if self.is_stopped:
+            return 0, ""
         cfg = self._get_config()
         if cfg.is_off:
             return 0, ""
         now_dt = self._now_provider()
         now_ts = int(now_dt.timestamp())
-        pushed = (0, "")
-        if cfg.is_active and cfg.background_radar.notify_via_gateway:
-            pushed = self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
-        self.cleanup_expired_proposals(now_ts=now_ts)
-        return pushed
+        try:
+            self.cleanup_expired_proposals(now_ts=now_ts)
+            if self.is_stopped:
+                return 0, ""
+            pushed = (0, "")
+            if cfg.is_active and cfg.background_radar.notify_via_gateway:
+                pushed = self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+            return pushed
+        except StoreClosedError:
+            return 0, ""
 
     @staticmethod
     def _sanitize_event_text(raw: Any, *, max_len: int) -> str:
@@ -512,25 +552,28 @@ class BackgroundRadar:
             cleaned = cleaned[: max_len - 1].rstrip() + "…"
         return cleaned
 
-    def ingest_external_finding(
+    def ingest_external_finding_detailed(
         self,
         payload: Mapping[str, Any],
         *,
         allow_push: bool = True,
-    ) -> Optional[int]:
-        """Ingest a read-only finding emitted by a companion plugin (e.g. ``hermes-lookout-comms``).
+    ) -> tuple[Optional[int], str]:
+        """Ingest a companion finding and return ``(proposal_id_or_none, status)``.
 
-        Sanitizes control characters/whitespace and bounds field lengths before storing or
-        surfacing to chat context, then runs through the exact same decline filter, semantic
-        dedup, inbox storage, and quiet-hours/cap-bounded delivery path as built-in radar sources.
+        Status values: ``persisted`` | ``grouped`` | ``filtered_declined`` |
+        ``filtered_duplicate`` | ``ignored_invalid`` | ``deferred_off`` | ``stopped``.
         """
+        if self.is_stopped:
+            return None, "stopped"
         cfg = self._get_config()
-        if cfg.is_off or not isinstance(payload, Mapping):
-            return None
+        if cfg.is_off:
+            return None, "deferred_off"
+        if not isinstance(payload, Mapping):
+            return None, "ignored_invalid"
         title = self._sanitize_event_text(payload.get("title"), max_len=160)
         reason = self._sanitize_event_text(payload.get("reason"), max_len=240)
         if not title or not reason:
-            return None
+            return None, "ignored_invalid"
 
         source = self._sanitize_event_text(payload.get("source") or "external", max_len=64) or "external"
         suggested_action = (
@@ -544,65 +587,125 @@ class BackgroundRadar:
         fp = self._sanitize_event_text(payload.get("fingerprint"), max_len=128) or fingerprint_text(
             f"ext:{source}:{title}:{reason}", strip_numbers=True
         )
+        ext_id = self._sanitize_event_text(
+            payload.get("external_id") or payload.get("identity_key") or payload.get("source_key") or "",
+            max_len=160,
+        )
+        is_sensitive = bool(payload.get("sensitive")) or is_sensitive_text(
+            f"{title} {reason} {suggested_action} {match_text}"
+        )
 
         now_dt = self._now_provider()
         now_ts = int(now_dt.timestamp())
 
-        declined = self._store.find_matching_decline(
-            fingerprint=fp,
-            prompt_text=match_text,
-            summary_text=title,
-            target_key="*",
-            similarity_threshold=cfg.conversation_guard.similarity_threshold,
-            now_ts=now_ts,
-        )
-        if declined is not None:
-            return None
-
-        if self._store.has_similar_proposal(
-            title=title,
-            reason=reason,
-            source=source,
-            similarity_threshold=min(0.72, cfg.conversation_guard.similarity_threshold),
-        ):
-            return None
-
-        prio = classify_external_priority(
-            source=source,
-            title=title,
-            explicit_priority=payload.get("priority"),
-        )
-        prop_id = self._store.upsert_proposal(
-            fingerprint=fp,
-            source=source,
-            title=title,
-            reason=reason,
-            suggested_action=suggested_action,
-            priority=prio,
-            now_ts=now_ts,
-        )
-        if prop_id is None:
-            return None
-
-        if cfg.is_shadow:
-            self._store.log_shadow_event(
-                kind="external_finding_shadow",
-                summary=f"[{source}] #{prop_id}: {title}",
-                detail={"reason": reason},
-                limit=cfg.shadow_log_limit,
+        try:
+            declined = self._store.find_matching_decline(
+                fingerprint=fp,
+                prompt_text=match_text,
+                summary_text=title,
+                target_key="*",
+                similarity_threshold=cfg.conversation_guard.similarity_threshold,
+                semantic=(not is_sensitive),
                 now_ts=now_ts,
             )
-            return prop_id
+            if declined is not None:
+                return None, "filtered_declined"
 
-        if allow_push:
-            self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+            prio = classify_external_priority(
+                source=source,
+                title=title,
+                explicit_priority=payload.get("priority"),
+            )
+
+            similar = self._store.find_similar_proposal(
+                title=title,
+                reason=reason,
+                source=source,
+                external_id=ext_id,
+                similarity_threshold=min(0.72, cfg.conversation_guard.similarity_threshold),
+            )
+            if similar is not None:
+                if str(similar.get("fingerprint") or "") != fp:
+                    attach_status = self._store.attach_proposal_member_status(
+                        int(similar["id"]),
+                        fingerprint=fp,
+                        source=source,
+                        title=title,
+                        reason=reason,
+                        suggested_action=suggested_action,
+                        priority=prio,
+                        sensitive=is_sensitive,
+                        now_ts=now_ts,
+                    )
+                    if attach_status == "attached":
+                        return None, "grouped"
+                    if attach_status == "already_member":
+                        return None, "filtered_duplicate"
+                    # A03: Target group closed concurrently between lookup and attach — re-check declines
+                    # (in case the target was just declined), then persist as a standalone open proposal.
+                    recheck_declined = self._store.find_matching_decline(
+                        fingerprint=fp,
+                        prompt_text=match_text,
+                        summary_text=title,
+                        target_key="*",
+                        similarity_threshold=cfg.conversation_guard.similarity_threshold,
+                        semantic=(not is_sensitive),
+                        now_ts=now_ts,
+                    )
+                    if recheck_declined is not None:
+                        return None, "filtered_declined"
+                else:
+                    return None, "filtered_duplicate"
+
+            prop_id = self._store.upsert_proposal(
+                fingerprint=fp,
+                source=source,
+                title=title,
+                reason=reason,
+                suggested_action=suggested_action,
+                priority=prio,
+                sensitive=is_sensitive,
+                external_id=ext_id,
+                now_ts=now_ts,
+            )
+            if prop_id is None:
+                return None, "filtered_duplicate"
+
+            if cfg.is_shadow:
+                self._store.log_shadow_event(
+                    kind="external_finding_shadow",
+                    summary=f"[{source}] #{prop_id}: {title}",
+                    detail={"reason": reason},
+                    limit=cfg.shadow_log_limit,
+                    now_ts=now_ts,
+                )
+                return prop_id, "persisted"
+
+            if allow_push and not self.is_stopped:
+                self._maybe_push_unnotified(cfg=cfg, now_dt=now_dt, now_ts=now_ts)
+            return prop_id, "persisted"
+        except StoreClosedError:
+            return None, "stopped"
+
+    def ingest_external_finding(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        allow_push: bool = True,
+    ) -> Optional[int]:
+        """Ingest a read-only finding emitted by a companion plugin (e.g. ``hermes-lookout-comms``)."""
+        prop_id, _status = self.ingest_external_finding_detailed(payload, allow_push=allow_push)
         return prop_id
 
-    def resolve_external_findings(self, payload: Mapping[str, Any]) -> int:
-        """Auto-resolve open proposals when a companion plugin signals the source item is gone/done."""
+    def resolve_external_findings_detailed(self, payload: Mapping[str, Any]) -> tuple[int, str]:
+        """Auto-resolve open proposals and return ``(resolved_count, status)``."""
+        if self.is_stopped:
+            return 0, "stopped"
         cfg = self._get_config()
-        if cfg.is_off or not isinstance(payload, Mapping):
-            return 0
+        if cfg.is_off:
+            return 0, "deferred_off"
+        if not isinstance(payload, Mapping):
+            return 0, "ignored_invalid"
         fps: list[str] = []
         raw_list = payload.get("fingerprints")
         if isinstance(raw_list, (list, tuple, set)):
@@ -614,18 +717,26 @@ class BackgroundRadar:
         if single:
             fps.append(single)
         if not fps:
-            return 0
+            return 0, "ignored_invalid"
         now_ts = int(self._now_provider().timestamp())
-        resolved = self._store.resolve_proposals_by_fingerprints(fps, now_ts=now_ts)
-        if resolved and cfg.is_shadow:
-            reason = self._sanitize_event_text(payload.get("reason") or "external_resolve", max_len=120) or "external_resolve"
-            self._store.log_shadow_event(
-                kind="external_resolve_shadow",
-                summary=f"Auto-resolved {resolved} open proposal(s) ({reason})",
-                detail={"count": resolved, "reason": reason},
-                limit=cfg.shadow_log_limit,
-                now_ts=now_ts,
-            )
+        try:
+            resolved = self._store.resolve_proposals_by_fingerprints(fps, now_ts=now_ts)
+            if resolved and cfg.is_shadow:
+                reason = self._sanitize_event_text(payload.get("reason") or "external_resolve", max_len=120) or "external_resolve"
+                self._store.log_shadow_event(
+                    kind="external_resolve_shadow",
+                    summary=f"Auto-resolved {resolved} open proposal(s) ({reason})",
+                    detail={"count": resolved, "reason": reason},
+                    limit=cfg.shadow_log_limit,
+                    now_ts=now_ts,
+                )
+            return resolved, "resolved"
+        except StoreClosedError:
+            return 0, "stopped"
+
+    def resolve_external_findings(self, payload: Mapping[str, Any]) -> int:
+        """Auto-resolve open proposals when a companion plugin signals the source item is gone/done."""
+        resolved, _status = self.resolve_external_findings_detailed(payload)
         return resolved
 
     def send_test_notification(self) -> tuple[bool, str]:
@@ -750,12 +861,16 @@ class BackgroundRadar:
         for cand in candidates:
             if len(created_ids) >= radar_cfg.max_proposals_per_scan:
                 break
+            cand_sensitive = bool(cand.sensitive) or is_sensitive_text(
+                f"{cand.title} {cand.reason} {cand.suggested_action} {cand.match_text}"
+            )
             declined = self._store.find_matching_decline(
                 fingerprint=cand.fingerprint,
                 prompt_text=cand.match_text,
                 summary_text=cand.title,
                 target_key="*",
                 similarity_threshold=cfg.conversation_guard.similarity_threshold,
+                semantic=(not cand_sensitive),
                 now_ts=now_ts,
             )
             if declined is not None:
@@ -778,6 +893,7 @@ class BackgroundRadar:
                 reason=cand.reason,
                 suggested_action=cand.suggested_action,
                 priority=cand.priority,
+                sensitive=cand_sensitive,
                 now_ts=now_ts,
             )
             if prop_id is None:
@@ -835,13 +951,21 @@ class BackgroundRadar:
         now_dt: datetime,
         now_ts: int,
     ) -> tuple[int, str]:
+        if self.is_stopped:
+            return 0, ""
         radar_cfg = cfg.background_radar
         if not cfg.is_active or not radar_cfg.notify_via_gateway:
+            return 0, ""
+
+        # Always expire stale proposals BEFORE selecting items to push (M17).
+        self.cleanup_expired_proposals(now_ts=now_ts)
+        if self.is_stopped:
             return 0, ""
 
         pending = self._store.list_unnotified_open_proposals(
             limit=radar_cfg.max_proposals_per_scan,
             now_ts=now_ts,
+            max_age_days=(radar_cfg.proposal_expire_days if cfg.config_reliable else 0),
         )
         if not pending:
             return 0, ""
@@ -875,6 +999,8 @@ class BackgroundRadar:
             return 0, "queued for next desktop chat"
 
         origin = self.resolve_notify_target(cfg)
+        if self.is_stopped:
+            return 0, ""
         if origin is None:
             return 0, "no home channel configured"
 
@@ -894,6 +1020,9 @@ class BackgroundRadar:
             except Exception:
                 used_inline_card = False
 
+        if self.is_stopped:
+            return 0, ""
+
         if not used_inline_card:
             if self._inject_origin_provider is None:
                 return 0, "no gateway injector"
@@ -906,14 +1035,20 @@ class BackgroundRadar:
             if not ok:
                 return 0, "gateway injection refused (check allow_gateway_injection: true)"
 
+        if self.is_stopped:
+            return 0, ""
+
         ids = [int(p["id"]) for p in sent_pending]
         target_key = f"{origin.get('platform')}:{origin.get('chat_id')}"
-        self._store.record_radar_push(
-            target_key=target_key,
-            proposal_ids=ids,
-            now_ts=now_ts,
-            escalate_backoff=not high_bypass,
-        )
+        try:
+            self._store.record_radar_push(
+                target_key=target_key,
+                proposal_ids=ids,
+                now_ts=now_ts,
+                escalate_backoff=not high_bypass,
+            )
+        except StoreClosedError:
+            return 0, ""
         via_suffix = " (inline buttons)" if used_inline_card else ""
         if channel == "both":
             return len(ids), f"pushed to {origin.get('platform')}{via_suffix} + queued for next desktop chat"
@@ -1163,6 +1298,7 @@ class BackgroundRadar:
                 orig_prio = str(row.get("priority") or "normal").strip().lower()
                 if orig_prio not in {"high", "normal", "low"}:
                     orig_prio = "normal"
+                orig_sensitive = bool(row.get("sensitive")) or is_sensitive_proposal(row)
                 if not orig_title:
                     continue
                 results.append(CandidateProposal(
@@ -1173,6 +1309,7 @@ class BackgroundRadar:
                     suggested_action=orig_action,
                     match_text=f"{label} {orig_title} {orig_reason}",
                     priority=orig_prio,
+                    sensitive=orig_sensitive,
                 ))
         return results, errors, clean_sources
 
@@ -1512,7 +1649,7 @@ def _format_desktop_card(proposals: list[dict[str, Any]]) -> str:
             f"  *Why:* {it['reason']}\n"
             f"  *Suggested:* {it['suggested_action']}"
         )
-    lines.append("*(Reply normally in chat, snooze with `/lookout inbox snooze <id> 2h`, or hide permanently with `/lookout inbox decline <id>`.)*")
+    lines.append("*(Reply normally in chat, snooze with `/lookout inbox snooze <id> 2h`, or suppress similar topics with `/lookout inbox decline <id>`.)*")
     return "\n".join(lines)
 
 
@@ -1525,10 +1662,11 @@ def _format_desktop_context_nudge(proposals: list[dict[str, Any]]) -> str:
         "any write or scheduling tools yet:",
     ]
     for it in proposals:
-        action = str(it.get("suggested_action") or "").strip()
+        safe_title, safe_reason, safe_action, _redacted = redact_proposal_for_llm(it)
+        action = safe_action.strip()
         suffix = f" | Suggested: {action}" if action else ""
         prio_tag = "[HIGH] " if str(it.get("priority") or "normal").lower() == "high" else ""
-        lines.append(f"- #{it['id']} {prio_tag}({it['source']}): {it['title']} — Why: {it['reason']}{suffix}")
+        lines.append(f"- #{it['id']} {prio_tag}({it['source']}): {safe_title} — Why: {safe_reason}{suffix}")
     return "\n".join(lines)
 
 
@@ -1553,7 +1691,12 @@ def _format_overnight_catchup(
         held_names = [f"{r.get('job_name') or r.get('job_id')} ({r.get('reason') or 'held'})" for r in held_rows[:4]]
         lines.append(f"- Held cron delivery(s): {', '.join(held_names)}")
     if waiting_open:
-        titles = [str(p.get("title") or "")[:60] for p in waiting_open[:3]]
+        titles: list[str] = []
+        for p in waiting_open[:3]:
+            if is_sensitive_proposal(p):
+                titles.append(f"[Sensitive finding #{p.get('id', '?')} — inspect locally]")
+            else:
+                titles.append(str(p.get("title") or "")[:60])
         lines.append(f"- Waiting Lookout inbox item(s) ({len(waiting_open)}): {'; '.join(titles)} (`/lookout inbox`)")
     lines.append(
         "Use this purely as awareness (mention briefly only if helpful or if the user asks what happened / what's next). "
@@ -1571,11 +1714,12 @@ def _format_proactive_brief(proposals: list[dict[str, Any]]) -> str:
         "",
     ]
     for it in proposals:
+        safe_title, safe_reason, safe_action, _redacted = redact_proposal_for_llm(it)
         prio_tag = "[HIGH] " if str(it.get("priority") or "normal").lower() == "high" else ""
         lines.append(
-            f"- #{it['id']} {prio_tag}[{it['source']}] {it['title']}\n"
-            f"  Why: {it['reason']}\n"
-            f"  Suggested: {it['suggested_action']}"
+            f"- #{it['id']} {prio_tag}[{it['source']}] {safe_title}\n"
+            f"  Why: {safe_reason}\n"
+            f"  Suggested: {safe_action}"
         )
     lines.append("")
     lines.append(
@@ -1777,9 +1921,10 @@ def _read_peer_open_proposals_ro(db_path: Path, *, limit: int = 20) -> tuple[lis
     try:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
         prio_expr = "priority" if "priority" in cols else "'normal' AS priority"
+        sens_expr = "sensitive" if "sensitive" in cols else "0 AS sensitive"
         rows = conn.execute(
             f"""
-            SELECT id, fingerprint, source, title, reason, suggested_action, {prio_expr}, created_at
+            SELECT id, fingerprint, source, title, reason, suggested_action, {prio_expr}, {sens_expr}, created_at
             FROM proposals
             WHERE state = 'open'
             ORDER BY created_at DESC

@@ -78,6 +78,28 @@ def _as_str_list(val: Any, default: list[str]) -> list[str]:
     return list(default)
 
 
+_DASHBOARD_PLACEHOLDER_RE = re.compile(
+    r"(?:sensitive\s+email\b|view\s+locally\s+in\s+/comms\s+inbox|withheld\s+from\s+automatic"
+    r"|sensitive\s+\w+\s+finding\b|details\s+kept\s+local|\[sensitive\b|exact\s+match\s+only)",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_dashboard_proposal(prop: Mapping[str, Any]) -> bool:
+    """Return True when a proposal is flagged sensitive or carries a generic redaction placeholder (R04)."""
+    if bool(prop.get("sensitive")):
+        return True
+    try:
+        from ..normalize import is_redacted_placeholder_text, is_sensitive_proposal
+        if is_sensitive_proposal(prop) or is_redacted_placeholder_text(str(prop.get("title") or "")):
+            return True
+    except Exception:
+        pass
+    title = str(prop.get("title") or "")
+    reason = str(prop.get("reason") or "")
+    return bool(_DASHBOARD_PLACEHOLDER_RE.search(f"{title} {reason}"))
+
+
 def _clean_decline_topic(title: str) -> str:
     text = (title or "").strip()
     if text.startswith("[") and "]" in text[:32]:
@@ -159,19 +181,118 @@ def _fmt_ts(ts: Optional[int]) -> str:
         return ""
 
 
-def _read_readonly_config() -> Mapping[str, Any]:
+def _extract_plugin_settings_checked(entry: Any) -> tuple[dict[str, Any], bool]:
+    """Read plugin settings with Hermes's legacy ``config`` subtree fallback and structural validation (A04/F02).
+
+    Returns ``(merged_settings, structurally_reliable)``. Marks unreliable when ``entry``,
+    ``settings``, ``config``, or structured sub-blocks (e.g. ``background_radar``) are non-dict
+    corrupt scalars so the dashboard never expires proposals on fallback defaults.
+    """
+    if entry is None:
+        return {}, True
+    if not isinstance(entry, dict):
+        return {}, False
+    ok = True
+    raw_legacy = entry.get("config")
+    raw_modern = entry.get("settings")
+    if raw_legacy is not None and not isinstance(raw_legacy, dict):
+        ok = False
+        legacy: dict[str, Any] = {}
+    else:
+        legacy = raw_legacy or {}
+    if raw_modern is not None and not isinstance(raw_modern, dict):
+        ok = False
+        modern: dict[str, Any] = {}
+    else:
+        modern = raw_modern or {}
+
+    structured_keys = ("background_radar", "delivery_gate", "conversation_guard")
+    nullable_leaves = {("delivery_gate", "quiet_hours")}
+    expiry_sensitive_leaves = {
+        ("background_radar", "proposal_expire_days"),
+        ("conversation_guard", "decline_expire_days"),
+    }
+    for sk in structured_keys:
+        if sk in legacy and legacy[sk] is not None and not isinstance(legacy[sk], dict):
+            ok = False
+        if sk in modern and modern[sk] is not None and not isinstance(modern[sk], dict):
+            ok = False
+
+    merged: dict[str, Any] = {}
+    for key, val in legacy.items():
+        if key in structured_keys and isinstance(val, dict):
+            merged[key] = dict(val)
+        else:
+            merged[key] = val
+
+    for key, val in modern.items():
+        if key in structured_keys:
+            if val is None:
+                # Explicit YAML null on an entire section in settings must not clobber a legacy dict.
+                if not isinstance(merged.get(key), dict):
+                    merged[key] = None
+            elif isinstance(val, dict):
+                nested = dict(merged[key]) if isinstance(merged.get(key), dict) else {}
+                for subk, subv in val.items():
+                    if subv is None and (key, subk) not in nullable_leaves:
+                        if subk in nested and nested[subk] is not None:
+                            continue
+                        nested[subk] = None
+                    else:
+                        nested[subk] = subv
+                merged[key] = nested
+            else:
+                merged[key] = val
+        elif val is None and merged.get(key) is not None:
+            continue
+        else:
+            merged[key] = val
+
+    for sec_key, leaf_key in expiry_sensitive_leaves:
+        sec_map = merged.get(sec_key)
+        if isinstance(sec_map, dict) and leaf_key in sec_map and sec_map[leaf_key] is None:
+            ok = False
+    return merged, ok
+
+
+def _extract_plugin_settings(entry: Any) -> dict[str, Any]:
+    """Read plugin settings with Hermes's legacy ``config`` subtree fallback (A04/F02)."""
+    merged, _ok = _extract_plugin_settings_checked(entry)
+    return merged
+
+
+def _is_failed_config_read(obj: Any) -> bool:
+    """Detect Hermes ``FailedConfigRead`` dict subclasses or non-Mapping failures (R03)."""
+    if not isinstance(obj, Mapping):
+        return True
+    if getattr(obj, "read_error", None) is not None:
+        return True
+    if type(obj).__name__ == "FailedConfigRead":
+        return True
+    return False
+
+
+def _read_readonly_config_checked() -> tuple[Mapping[str, Any], bool]:
     """Read the active Hermes profile config strictly read-only via Hermes's public API.
 
-    Never mutates the returned mapping, never reads or writes ``config.yaml`` directly,
-    and requires zero third-party packages.
+    Returns ``(config_mapping, loaded_ok)`` so callers can distinguish a legitimate
+    empty/default config from a transient config read failure or ``FailedConfigRead`` (M18/R03).
     """
     try:
         from hermes_cli.config import load_config_readonly
 
         parsed = load_config_readonly()
-        return parsed if isinstance(parsed, Mapping) else {}
+        if _is_failed_config_read(parsed):
+            return {}, False
+        return parsed, True
     except Exception:
-        return {}
+        return {}, False
+
+
+def _read_readonly_config() -> Mapping[str, Any]:
+    """Read the active Hermes profile config strictly read-only via Hermes's public API."""
+    cfg, _ok = _read_readonly_config_checked()
+    return cfg
 
 
 def _open_ledger_rw(home: Path) -> sqlite3.Connection:
@@ -235,6 +356,18 @@ def _open_ledger_rw(home: Path) -> sqlite3.Connection:
             value TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS proposal_members (
+            proposal_id INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            suggested_action TEXT NOT NULL DEFAULT '',
+            priority TEXT NOT NULL DEFAULT 'normal',
+            sensitive INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (proposal_id, fingerprint)
+        );
         """
     )
     cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
@@ -242,6 +375,10 @@ def _open_ledger_rw(home: Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE proposals ADD COLUMN snooze_until INTEGER")
     if "priority" not in cols:
         conn.execute("ALTER TABLE proposals ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
+    if "sensitive" not in cols:
+        conn.execute("ALTER TABLE proposals ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0")
+    if "external_id" not in cols:
+        conn.execute("ALTER TABLE proposals ADD COLUMN external_id TEXT NOT NULL DEFAULT ''")
     dec_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(declines)").fetchall()}
     if "reason" not in dec_cols:
         conn.execute("ALTER TABLE declines ADD COLUMN reason TEXT NOT NULL DEFAULT 'user_denied'")
@@ -400,14 +537,20 @@ class LookoutDashboardService:
     def _home(self) -> Path:
         return self._home_provider()
 
-    def _read_config(self) -> Mapping[str, Any]:
+    def _read_config_checked(self) -> tuple[Mapping[str, Any], bool]:
         if self._config_provider is not None:
             try:
                 cfg = self._config_provider()
-                return cfg if isinstance(cfg, Mapping) else {}
+                if _is_failed_config_read(cfg):
+                    return {}, False
+                return cfg, True
             except Exception:
-                return {}
-        return _read_readonly_config()
+                return {}, False
+        return _read_readonly_config_checked()
+
+    def _read_config(self) -> Mapping[str, Any]:
+        cfg, _ok = self._read_config_checked()
+        return cfg
 
     def get_overview(self) -> dict[str, Any]:
         home = self._home()
@@ -415,13 +558,15 @@ class LookoutDashboardService:
         now_ts = int(now_dt.timestamp())
         day_start = _local_day_start_ts(now_dt)
 
-        raw_cfg = self._read_config()
+        raw_cfg, config_loaded_ok = self._read_config_checked()
         plugins = raw_cfg.get("plugins") if isinstance(raw_cfg.get("plugins"), dict) else {}
         enabled_list = set(str(x) for x in (plugins.get("enabled") or []))
         entries = plugins.get("entries") if isinstance(plugins.get("entries"), dict) else {}
 
-        l_entry = entries.get("hermes-lookout") if isinstance(entries.get("hermes-lookout"), dict) else {}
-        l_set = l_entry.get("settings") if isinstance(l_entry.get("settings"), dict) else {}
+        raw_l_entry = entries.get("hermes-lookout")
+        l_entry = raw_l_entry if isinstance(raw_l_entry, dict) else {}
+        l_set, l_struct_ok = _extract_plugin_settings_checked(raw_l_entry)
+        config_loaded_ok = config_loaded_ok and l_struct_ok
         br = l_set.get("background_radar") if isinstance(l_set.get("background_radar"), dict) else {}
         dg = l_set.get("delivery_gate") if isinstance(l_set.get("delivery_gate"), dict) else {}
 
@@ -431,19 +576,28 @@ class LookoutDashboardService:
 
         conn = _open_ledger_rw(home)
         try:
-            # Apply the same auto-TTL housekeeping as /lookout inbox
-            if ttl_days > 0:
+            # Apply the same auto-TTL housekeeping as /lookout inbox ONLY when config loaded cleanly (M18).
+            if config_loaded_ok and ttl_days > 0:
                 cutoff = now_ts - ttl_days * 86400
-                conn.execute(
-                    """
-                    UPDATE proposals
-                    SET state = 'expired', snooze_until = NULL, updated_at = ?
-                    WHERE state = 'open'
-                      AND COALESCE(snooze_until, created_at) < ?
-                      AND (snooze_until IS NULL OR snooze_until <= ?)
-                    """,
-                    (now_ts, cutoff, now_ts),
-                )
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        UPDATE proposals
+                        SET state = 'expired', snooze_until = NULL, updated_at = ?
+                        WHERE state = 'open'
+                          AND COALESCE(snooze_until, created_at) < ?
+                          AND (snooze_until IS NULL OR snooze_until <= ?)
+                        """,
+                        (now_ts, cutoff, now_ts),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
 
             open_rows = conn.execute(
                 "SELECT * FROM proposals WHERE state = 'open' ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id DESC LIMIT 60"
@@ -517,7 +671,7 @@ class LookoutDashboardService:
 
         # Companion hermes-lookout-comms snapshot (strictly read-only!)
         c_entry = entries.get("hermes-lookout-comms") if isinstance(entries.get("hermes-lookout-comms"), dict) else {}
-        c_set = c_entry.get("settings") if isinstance(c_entry.get("settings"), dict) else {}
+        c_set = _extract_plugin_settings(c_entry)
         c_mail = c_set.get("mail") if isinstance(c_set.get("mail"), dict) else {}
         c_cal = c_set.get("calendar") if isinstance(c_set.get("calendar"), dict) else {}
         comms_installed = _find_comms_plugin_root(home) is not None or "hermes-lookout-comms" in enabled_list
@@ -665,34 +819,47 @@ class LookoutDashboardService:
                     "UPDATE proposals SET state = ?, snooze_until = NULL, updated_at = ? WHERE id = ?",
                     (new_state, now_ts, int(proposal_id)),
                 )
+                conn.execute("DELETE FROM proposal_members WHERE proposal_id = ?", (int(proposal_id),))
 
                 if act == "decline":
                     raw_cfg = self._read_config()
-                    cg = (
+                    l_entry_dec = (
                         (raw_cfg.get("plugins") or {})
                         .get("entries", {})
                         .get("hermes-lookout", {})
-                        .get("settings", {})
-                        .get("conversation_guard", {})
                     )
+                    l_set_dec = _extract_plugin_settings(l_entry_dec)
+                    cg = l_set_dec.get("conversation_guard", {})
                     expire_days = _as_int(cg.get("decline_expire_days"), 30, minimum=1, maximum=365) if isinstance(cg, dict) else 30
                     expires_at = now_ts + max(1, expire_days) * 86400
-                    prompt_norm = _clean_decline_topic(str(prop.get("title") or ""))
-                    fp = str(prop.get("fingerprint") or hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:32])
+                    raw_title = str(prop.get("title") or "")
+                    is_sens = bool(prop.get("sensitive")) or _is_sensitive_dashboard_proposal(prop)
+                    if is_sens:
+                        prompt_norm = ""
+                        summary_val = "[Sensitive item — exact match only]"
+                        fp = str(prop.get("fingerprint") or hashlib.sha256(f"sens:{proposal_id}:{now_ts}".encode("utf-8")).hexdigest()[:32])
+                    else:
+                        prompt_norm = _clean_decline_topic(raw_title)
+                        summary_val = raw_title[:180]
+                        fp = str(prop.get("fingerprint") or hashlib.sha256(prompt_norm.encode("utf-8")).hexdigest()[:32])
                     conn.execute(
                         """
                         INSERT INTO declines
                             (fingerprint, target_key, schedule_norm, prompt_norm, summary, reason, created_at, expires_at)
                         VALUES (?, '*', '', ?, ?, 'dashboard_declined', ?, ?)
                         """,
-                        (fp, prompt_norm, str(prop["title"])[:180], now_ts, expires_at),
+                        (fp, prompt_norm, summary_val, now_ts, expires_at),
                     )
                     conn.execute("COMMIT")
                     return {
                         "ok": True,
                         "proposal_id": int(proposal_id),
                         "action": act,
-                        "message": f"Permanently declined #{proposal_id} (added to decline memory).",
+                        "message": (
+                            f"Declined #{proposal_id} (exact sensitive item suppressed for {max(1, expire_days)} day(s))."
+                            if is_sens
+                            else f"Declined #{proposal_id} (similar topics suppressed for {max(1, expire_days)} day(s))."
+                        ),
                     }
 
                 conn.execute("COMMIT")
@@ -724,12 +891,12 @@ class LookoutDashboardService:
     def discover_calendars(self) -> dict[str, Any]:
         home = self._home()
         raw_cfg = self._read_config()
-        c_set = (
+        c_entry = (
             (raw_cfg.get("plugins") or {})
             .get("entries", {})
             .get("hermes-lookout-comms", {})
-            .get("settings", {})
         )
+        c_set = _extract_plugin_settings(c_entry)
         c_cal = c_set.get("calendar") if isinstance(c_set, dict) and isinstance(c_set.get("calendar"), dict) else {}
         active_ids = set(
             str(cid).strip()
@@ -766,12 +933,12 @@ class LookoutDashboardService:
     def run_contact_warmup(self) -> dict[str, Any]:
         home = self._home()
         raw_cfg = self._read_config()
-        c_set = (
+        c_entry = (
             (raw_cfg.get("plugins") or {})
             .get("entries", {})
             .get("hermes-lookout-comms", {})
-            .get("settings", {})
         )
+        c_set = _extract_plugin_settings(c_entry)
         if self._warmup_fn is not None:
             cands, scanned, backend, err = self._warmup_fn(home, c_set if isinstance(c_set, dict) else {})
             if err and not cands:
