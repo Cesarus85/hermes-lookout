@@ -40,17 +40,17 @@ PROACTIVE_GUIDANCE_SECTION_ID = "hermes-lookout.scheduling-guidance"
 PROACTIVE_GUIDANCE_TEXT = (
     "Proactive scheduling rules:\n"
     "- Source-of-truth hierarchy: for fixed-time appointments (date + time/location: doctor, haircut, "
-    "training, meetings, travel), prefer the user's Calendar FIRST as primary source of truth whenever "
-    "a calendar tool or skill is available. Use Family Brain / notes / task vaults for tasks without "
-    "fixed time slots, projects, or background notes, and `cronjob_manage` only for proactive reminders "
-    "or recurring watchers.\n"
-    "- Before creating a cron reminder/watcher, call `cronjob_manage(action='list')` to check existing "
-    "jobs and update a matching job instead of creating a duplicate.\n"
-    "- Do NOT create jobs for other people's plans, things already finished, routines the user already "
-    "keeps, general questions, or topics the user explicitly opted out of.\n"
-    "- For recurring watchers, include a clear silence condition (`[SILENT]` when nothing changed) "
-    "and an end condition, and prefer `monitor_script` / `monitor_url` so idle ticks cost zero tokens.\n"
-    "- Never claim you scheduled or created a reminder unless the scheduling tool actually succeeded in this turn."
+    "training, meetings, travel), prefer the user's Calendar FIRST whenever a calendar tool/skill is "
+    "available. Use Family Brain / notes / task vaults for unscheduled tasks or projects, and "
+    "`cronjob_manage` only for proactive reminders or recurring watchers.\n"
+    "- Before creating a cron reminder/watcher, call `cronjob_manage(action='list')` and update any "
+    "matching job instead of creating a duplicate.\n"
+    "- Do NOT create jobs for casual mentions, hypotheticals, other people's plans, finished items, "
+    "existing routines, general questions, or opted-out topics — a mention is NOT a scheduling request "
+    "unless the user asks or needs follow-up on their own obligation.\n"
+    "- Recurring watchers must include a `[SILENT]` no-change rule and end condition, preferring "
+    "`monitor_script` / `monitor_url` for zero-token idle ticks.\n"
+    "- Never claim you scheduled or created a reminder unless the tool succeeded in this turn."
 )
 
 _EXPLICIT_DENY_CHOICES = frozenset({
@@ -371,10 +371,61 @@ class ConversationGuard:
                         self._pending.pop(k, None)
                     break
 
+        # Support both our fallback proposals and native #158289 single/batched schedule cards.
+        raw_jobs = kwargs.get("jobs")
+        if proposal is None and isinstance(raw_jobs, (list, tuple)) and raw_jobs:
+            kind = str(kwargs.get("kind") or "").lower()
+            pattern_key = str(kwargs.get("pattern_key") or "").lower()
+            if kind in {"", "schedule", "schedule_edit"} or "cron" in pattern_key:
+                declined_items: list[PendingProposal] = []
+                for entry in raw_jobs:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    explicitly_unchecked = (
+                        entry.get("include") is False
+                        or entry.get("selected") is False
+                        or entry.get("approved") is False
+                    )
+                    if choice not in _EXPLICIT_DENY_CHOICES and not explicitly_unchecked:
+                        continue
+                    jname = str(entry.get("name") or entry.get("title") or "").strip()
+                    jprompt = str(entry.get("prompt") or entry.get("description") or "").strip()
+                    jdesc = f"{jname}: {jprompt}".strip(": ") if (jname and jprompt) else (jname or jprompt)
+                    if not jdesc:
+                        continue
+                    declined_items.append(PendingProposal(
+                        fingerprint=fingerprint_text(jdesc, strip_numbers=True),
+                        target_key="*",
+                        schedule_norm=canonicalize_schedule(entry.get("schedule")),
+                        prompt_norm=normalize_text(jprompt or jdesc, strip_numbers=True),
+                        summary=(jname or jdesc)[:120],
+                        action="create",
+                        created_at=time.monotonic(),
+                    ))
+                for item in declined_items:
+                    if cfg.is_shadow:
+                        self._store.log_shadow_event(
+                            kind="decline_recorded_shadow",
+                            session_id=session_id,
+                            target_key=item.target_key,
+                            summary=f"Would remember decline for '{item.summary}'",
+                            limit=cfg.shadow_log_limit,
+                        )
+                    else:
+                        self._store.record_decline(
+                            fingerprint=item.fingerprint,
+                            target_key=item.target_key,
+                            schedule_norm=item.schedule_norm,
+                            prompt_norm=item.prompt_norm,
+                            summary=item.summary,
+                            expire_days=cfg.conversation_guard.decline_expire_days,
+                            reason=f"denied:{choice or 'unchecked'}",
+                        )
+                return
+
         if choice not in _EXPLICIT_DENY_CHOICES:
             return
 
-        # Support both our fallback proposals and future native #158289 schedule cards.
         if proposal is None:
             pattern_key = str(kwargs.get("pattern_key") or "").lower()
             kind = str(kwargs.get("kind") or "").lower()

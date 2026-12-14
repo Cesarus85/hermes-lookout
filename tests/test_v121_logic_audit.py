@@ -669,6 +669,57 @@ class TestV121LogicAudit(unittest.TestCase):
         self.assertIn("reason", drow.keys())
         self.assertNotIn("imap", drow["prompt_norm"].lower())
 
+    def test_v123_batched_schedule_card_declines_and_watch_match_boilerplate(self) -> None:
+        from hermes_lookout_pkg.conversation_guard import PROACTIVE_GUIDANCE_TEXT
+
+        # Guidance explicitly guards casual mentions vs real scheduling requests
+        self.assertIn("mention is NOT a scheduling request", PROACTIVE_GUIDANCE_TEXT)
+
+        cfg = load_config({"mode": "full"})
+        guard = ConversationGuard(store=self.store, get_config=lambda: cfg)
+
+        # Batched #158289 card: user keeps Job A (include=True) and unchecks Job B (include=False)
+        guard.on_post_approval_response(
+            session_id="s-batch",
+            choice="allow",
+            kind="schedule",
+            jobs=[
+                {"name": "Flight Check-In", "prompt": "Remind before flight", "schedule": "in 12h", "include": True},
+                {"name": "Weather Digest", "prompt": "Send daily rain forecast", "schedule": "0 8 * * *", "include": False},
+            ],
+        )
+        # Job B recorded as declined; Job A NOT declined!
+        self.assertIsNone(
+            self.store.find_matching_decline(
+                fingerprint=fingerprint_text("Flight Check-In"),
+                prompt_text="Remind before flight",
+                summary_text="Flight Check-In",
+            )
+        )
+        self.assertIsNotNone(
+            self.store.find_matching_decline(
+                fingerprint=fingerprint_text("Weather Digest"),
+                prompt_text="Send daily rain forecast",
+                summary_text="Weather Digest",
+            )
+        )
+
+        # Watch Match boilerplate stripped cleanly so declining one watch email doesn't block another
+        self._record_decline_simple(
+            fp="watch-1",
+            summary="Watch Match: Fully signed Dana contract",
+            prompt_text='Watch Match: Fully signed Dana contract — Unread email from Dana — matches your watch item "Dana contract" (via imap, left unread).',
+            now_ts=self.now_ts - 3600,
+        )
+        self.assertIsNone(
+            self.store.find_matching_decline(
+                fingerprint=fingerprint_text("Watch Match: Notary appointment"),
+                prompt_text='Watch Match: Notary appointment — Unread email from Notary — matches your watch item "@notar.de" (via imap, left unread).',
+                summary_text="Watch Match: Notary appointment",
+                now_ts=self.now_ts,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

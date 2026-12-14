@@ -1503,7 +1503,8 @@ def format_timestamp(ts: int) -> str:
 
 _PROPOSAL_PREFIXES = (
     # English prefixes
-    "vip mail:",
+    "watch match:",
+    "watch match ",
     "ai triage mail:",
     "ai triage mail ",
     "vip mail:",
